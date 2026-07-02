@@ -189,32 +189,47 @@ impl Mode for Jelly {
         draw_sphere(organ, 0.34 + self.glow * 0.08, None, with_alpha(amber(), 0.26 + self.glow * 0.28));
         draw_sphere(organ, 0.19, None, with_alpha(mix(amber(), spec(), 0.5), 0.6 + self.glow * 0.35));
 
-        // Tentacles: phase-delayed sway chains hanging from the skirt. Each link
-        // lags the one above, so they trail and curl like drapery in a current.
+        // Tentacles: phase-delayed sway chains hanging from the skirt. Each root
+        // is computed with the EXACT bell-rim formula (same pinch, stretch and
+        // scallop at k = 1), so the tentacles ride the swim stroke instead of
+        // detaching from a rim that has contracted away from them.
         let n_tent = (self.tentacles as usize).clamp(5, 14);
         let links = 15;
-        let skirt_theta = lat_max;
+        let stretch = 1.0 + squeeze * 0.16;
+        let pinch_rim = 1.0 + 0.14 * (self.stroke - 2.4).sin() * (0.35 + feat.bass) - squeeze * 0.10;
         for j in 0..n_tent {
             let phi = j as f32 / n_tent as f32 * std::f32::consts::TAU + 0.2;
-            let rim = 0.92 * bell_r;
-            let mut p = center + vec3(skirt_theta.sin() * phi.cos() * rim, skirt_theta.cos() * rim, skirt_theta.sin() * phi.sin() * rim);
+            let r_rim = bell_r * pinch_rim * (1.0 + 0.022 * (phi * 5.0 + self.stroke * 0.7).sin());
+            let mut p = center
+                + vec3(
+                    lat_max.sin() * phi.cos() * r_rim,
+                    lat_max.cos() * r_rim * stretch,
+                    lat_max.sin() * phi.sin() * r_rim,
+                );
+            // Sway in the tentacle's own frame: radial drape (in/out breathing)
+            // plus a gentler tangential swirl — consistent all around the bell.
+            let (rx, rz) = (phi.cos(), phi.sin());
+            let (tx, tz) = (-phi.sin(), phi.cos());
             let jf = hash01(j as i32 * 29);
             for k in 0..links {
                 let kf = k as f32 / links as f32;
-                let drape = (t * 1.35 + k as f32 * 0.52 + jf * std::f32::consts::TAU).sin();
+                let amp = (0.04 + kf * 0.17) * (0.35 + feat.mid * 0.8) * self.sway;
+                let drape = (t * 1.35 + kf * 7.8 + jf * std::f32::consts::TAU).sin();
+                let swirl = (t * 0.9 + kf * 5.2 + jf * 9.0).cos();
                 let shiver = (t * 9.0 + k as f32 * 1.7 + j as f32).sin() * feat.treble * 0.05;
-                let dx = (drape * (0.05 + kf * 0.16) * (0.3 + feat.mid) * self.sway + shiver) * phi.cos().signum().max(0.4);
-                let q = p + vec3(dx * phi.cos().abs().max(0.4), -0.26 - squeeze * 0.03, dx * phi.sin() * 0.4);
+                let dr = drape * amp + shiver;
+                let dtn = swirl * amp * 0.45;
+                let q = p + vec3(rx * dr + tx * dtn, -0.26 - squeeze * 0.03, rz * dr + tz * dtn);
                 let a = (1.0 - kf) * 0.8 + 0.15;
                 let c = mix(mix(teal(), spec(), 0.35), grade(0.6), self.glow * (1.0 - kf));
                 draw_line_3d(p, q, with_alpha(c, a));
                 p = q;
             }
         }
-        // Four shorter, brighter oral arms under the heart.
+        // Four shorter, brighter oral arms rooted on the organ itself.
         for j in 0..4 {
             let phi = j as f32 / 4.0 * std::f32::consts::TAU + 0.6;
-            let mut p = center + vec3(phi.cos() * 0.3, -0.2, phi.sin() * 0.3);
+            let mut p = organ + vec3(phi.cos() * 0.20, -0.06, phi.sin() * 0.20);
             for k in 0..9 {
                 let kf = k as f32 / 9.0;
                 let sway = (t * 1.7 + k as f32 * 0.7 + j as f32 * 2.1).sin() * (0.04 + kf * 0.12) * self.sway;
