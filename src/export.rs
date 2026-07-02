@@ -25,6 +25,15 @@ use crate::postfx::PostFx;
 use crate::track::Track;
 use crate::view;
 
+/// An offscreen target WITH a depth attachment. `render_target()` creates NONE
+/// ("no depth buffer" is literally in its docs), so a 3D mode drawn into it
+/// depth-fights itself — self-occluding meshes (Blob's sphere, Jelly's bell)
+/// resolve in painter's order and show their own far side through the front.
+/// The screen has depth, so the bug only ever appeared in exports.
+fn depth_target(width: u32, height: u32) -> RenderTarget {
+    render_target_ex(width, height, RenderTargetParams { depth: true, sample_count: 1 })
+}
+
 #[derive(Clone, Copy)]
 pub struct ExportSettings {
     pub width: u32,
@@ -108,7 +117,7 @@ impl Exporter {
             let _ = result_tx.send(res);
         });
 
-        let rt = render_target(settings.width, settings.height);
+        let rt = depth_target(settings.width, settings.height);
         rt.texture.set_filter(FilterMode::Linear);
         let postfx = PostFx::new(settings.width, settings.height);
 
@@ -246,7 +255,7 @@ impl Drop for Exporter {
 pub fn render_preview(settings: ExportSettings, mut mode: Box<dyn Mode>, track: &Track, frame: u32) -> Image {
     let mut analyser = Analyser::new(FFT_LEN);
     let mut window = vec![0.0f32; FFT_LEN];
-    let rt = render_target(settings.width, settings.height);
+    let rt = depth_target(settings.width, settings.height);
     rt.texture.set_filter(FilterMode::Linear);
     let mut postfx = PostFx::new(settings.width, settings.height);
     mode.reset(track);

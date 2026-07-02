@@ -49,10 +49,11 @@ theme: pick Background / Body / Hero / Highlight with color pickers in
 
 ## The modes
 
-Seventeen so far, mixing the flagship "the audio plays the game" modes with the
-classic music-visualizer staples (several ported in the spirit of the web
+Twenty-three so far, mixing the flagship "the audio plays the game" modes with
+the classic music-visualizer staples (many ported in the spirit of the web
 visualizers — Terrain, Mirrored Bars, Ring of Fire, Galaxy, Lava Lamp, Glow
-Pills):
+Pills, Clouds, Blob, Jellyfish — plus catalog classics like the radial waveform
+clock, the vectorscope and analog VU meters):
 
 **Waveform Breakout** — breakout with no player and no paddle sprite: **the live
 waveform IS the paddle.** It forms a deforming surface along the bottom of the
@@ -110,23 +111,52 @@ popping on the beat; stacked translucent halos merge into soft metaballs.
 **Glow Pills** — a soft cloud of glowing orbs flaring as a bass-driven focus
 point orbits through them; each orb also lights with its own frequency band.
 
-**Beat Surfer** — a [Vib-Ribbon](https://en.wikipedia.org/wiki/Vib-Ribbon)-style
-auto-runner played entirely by the music. At load the whole track is turned into
-one obstacle **course**: every beat is classified by its spectral character into
-a *typed* obstacle — a heavy/bass hit becomes an **arch** to leap, the music
-dropping out becomes a **gap** to stride, sustained mids a **ring** to spin
-through, treble a run of **teeth** to roll over — and then a min-gap sweep in
-distance spaces them so they never crowd each other (which also makes the old
-"jump on every beat" timing glitch *structurally* impossible: with the obstacles
-guaranteed far enough apart, the avatar's pose is a clean pure function of how
-far it's travelled, with no overlapping jump arcs to snap between). The track
-itself is a single undulating **ribbon** whose surface *is* that obstacle height
-field — a jump arch lifts the road, a gap dips it — rippled live by the waveform
-and graded by loudness. The runner jumps, spins, rolls and strides exactly as
-the obstacle it's clearing demands, and coins ride the same surface so each is
-collected on the music. The ribbon is shaded by a **custom PBR material**
-(see *The 3D look* below) — a brushed, normal-mapped metal surface that catches a
-warm key light and throbs on the beat.
+**Wave Ring** — the raw waveform wrapped into a breathing circle (the classic
+radial waveform clock): drones read as a smooth ring, percussive hits spike it
+into a star, loudness breathes the radius and beats flash an outer halo.
+
+**Phase Scope** — a vectorscope orbit: the signal is plotted against its own
+few-milliseconds-ago echo (delay embedding, rotated onto the M/S axes like real
+scope hardware), so tonal material traces slowly-precessing ellipses over an
+etched graticule, with phosphor persistence from the feedback pipeline.
+
+**VU Meters** — a rack of analog needle meters (bass / mid / treble, or one big
+master) with real meter ballistics — a damped ~300 ms spring, so the needles
+lean into sustained level and bounce off transients — plus red-zone arcs and
+peak lamps. The one deliberately skeuomorphic mode.
+
+**Clouds** — a slow nocturnal cloud deck: three parallax layers of tileable
+value-noise billow drift on the mids, the bass lights the near layer from
+within like a storm cell, and the strongest beats strike a forked lightning
+bolt under a cream moon. Weather, not fireworks.
+
+**Blob** — the classic audio blob: one lit organic sphere breathing with the
+bass, its skin rippled by drifting noise lobes (mids) and a fine treble
+shiver, backlit into a cream fresnel rim. A real self-occluding mesh through
+the PBR material.
+
+**Jellyfish** — a deep-sea drifter the music swims: the bell contracts in a
+travelling wave with the stroke driven by the bass, trailing tentacles sway on
+the mids and shiver on treble, an amber heart under the crown blinks on the
+beat, and god-ray light shafts breathe overhead.
+
+**Beat Surfer** — an audio-driven Subway Surfers, played entirely by the music.
+Three subway tracks run down a trench between station platforms, and at load the
+beat grid choreographs the whole run: every beat becomes one **move** that lands
+frame-exact on its beat. Heavy bass hits park a **chrome train** in the runner's
+lane — the swerve into a neighbour lane completes exactly on the beat; treble
+hits raise a striped **hurdle** (jump apex on the beat); the sustained mids hang
+a low **signal gantry** the runner slides under (deepest at the beat). A min-gap
+sweep in distance keeps every move window disjoint, and a lane-occupancy ledger
+guarantees the choreography never swerves into a parked train — if both
+neighbour lanes are blocked, the hit lands as a jump instead. Treble runs lay
+**coin arcs along the runner's own future path** (they follow the swerves and
+jump arcs), so every coin is collected on the music. The look is polished metal:
+the trains are near-mirror **chrome bodies** and the trackbed is wet-polished
+concrete, both lit by the PBR material's environment reflection — a graded dusk
+sky with a hot sun streak that sweeps along a car as it passes. Loudness drives
+the speed and FOV, bass flares the train headlights, mids light the skyline
+windows, treble glints the rails.
 
 **Rail Shooter** — a StarFox-style on-rails flight the music flies, built on the
 **same course generator**. Each typed event becomes a **wave** of angular wedge
@@ -142,12 +172,15 @@ so zero assets and it re-skins with the palette).
 
 ## The 3D look
 
-The two 3D modes are lit by a small **custom PBR material** (`src/material3d.rs`)
+The 3D modes are lit by a small **custom PBR material** (`src/material3d.rs`)
 written straight against macroquad's shader path — a world-space metallic-roughness
-model (Cook-Torrance GGX + a fresnel rim + a beat-driven emissive) with
-**procedurally-baked normal + roughness/metalness maps** (no image assets: a noise
-height-field is Sobel'd into a normal map at load). The Surfer ribbon and the Rail
-corridor carry real per-vertex world normals so the bump map has a frame to perturb;
+model (Cook-Torrance GGX + a fresnel rim + a beat-driven emissive + a fake
+environment reflection for polished metals: a graded sky and sun streak sampled
+along the reflected ray, which is what makes the Surfer's chrome trains mirror
+the dusk) with **procedurally-baked normal + roughness/metalness maps** (no image
+assets: a noise height-field is Sobel'd into a normal map at load). The Surfer
+trench, the Rail corridor, the Terrain, the Blob and the Jellyfish bell all carry
+real per-vertex world normals so the bump map has a frame to perturb;
 everything is lit and distance-fogged in one shader pass. The maps are baked neutral
 and tinted in-shader by the theme-graded vertex color, so a theme switch re-skins the
 lit surfaces too, and the material renders identically through the offscreen video

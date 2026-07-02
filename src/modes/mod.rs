@@ -5,13 +5,17 @@
 //! and draws in world units via [`crate::view::View`]. Adding a mode = one file
 //! here + one line in `main.rs`.
 
+pub mod blob;
 pub mod breakout;
+pub mod clouds;
 pub mod course;
 pub mod galaxy;
 pub mod heightfield;
+pub mod jelly;
 pub mod lava;
 pub mod mirror;
 pub mod nebula;
+pub mod phase;
 pub mod pills;
 pub mod radial;
 pub mod railshooter;
@@ -24,6 +28,8 @@ pub mod surfer;
 pub mod terrain;
 pub mod tunnel;
 pub mod vinyl;
+pub mod vu;
+pub mod wavering;
 
 use crate::analysis::Features;
 use crate::track::Track;

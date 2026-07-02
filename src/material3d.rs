@@ -98,6 +98,16 @@ void main() {
     col += LightColor * rim * (0.12 + 0.5 * Pulse);
     col += albedo * Pulse * 0.16;
 
+    // Fake environment reflection for polished metals: a graded sky plus a hot
+    // sun streak sampled along the reflected ray. Scaled by metalness and
+    // polish (and fresnel), so matte surfaces — Rock, rough panels — see none
+    // of it, while chrome picks up a sky it can mirror.
+    vec3 R = reflect(-V, N);
+    float upness = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 env = mix(Ambient * 0.45, Horizon * 1.8 + LightColor * 0.10, smoothstep(0.30, 0.75, upness));
+    env += LightColor * pow(max(dot(R, L), 0.0), 26.0) * 1.3;
+    col += env * F * metal * (1.0 - rough * 0.8);
+
     // Distance fog toward the horizon (matches the modes' hand-rolled fog).
     float dist = length(CamPos - wpos);
     float fz = dist * 0.030;
@@ -118,6 +128,9 @@ pub enum Surface {
     /// Matte multi-octave rock — the Terrain landscape (isotropic, no metal:
     /// the ribbon's lengthwise grooves read as scratches at mountain scale).
     Rock,
+    /// Near-mirror chrome: long-wave waviness in the normals (wavy reflections
+    /// are what sell chrome) + faint panel joins. Beat Surfer's trains + floor.
+    Chrome,
 }
 
 /// World-space light + look parameters for one bound draw.
@@ -138,6 +151,7 @@ struct Lit {
     panel: (Texture2D, Texture2D),
     ribbon: (Texture2D, Texture2D),
     rock: (Texture2D, Texture2D),
+    chrome: (Texture2D, Texture2D),
 }
 
 thread_local! {
@@ -151,7 +165,8 @@ fn v3(c: Color) -> Vec3 {
 /// Bilinear value-noise sample at a frequency. The lattice is hashed MODULO the
 /// frequency so the map is seamless under REPEAT wrap — without this every
 /// texture repeat shows up as a bright seam line across smooth surfaces.
-fn vnoise(fx: f32, fy: f32, freq: f32, seed: i32) -> f32 {
+/// (Also used by the Clouds / Blob modes for their organic shapes.)
+pub fn vnoise(fx: f32, fy: f32, freq: f32, seed: i32) -> f32 {
     let m = (freq as i32).max(1);
     let val = |ix: i32, iy: i32| {
         hash01(ix.rem_euclid(m).wrapping_mul(73856093) ^ iy.rem_euclid(m).wrapping_mul(19349663) ^ seed)
@@ -200,6 +215,12 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
                         + 0.07 * vnoise(fx, fy, 47.0, 53))
                     .clamp(0.0, 1.0)
                 }
+                Surface::Chrome => {
+                    // Mostly flat with a slow swell — the reflections wobble,
+                    // which is the chrome tell — plus crisp panel join lines.
+                    let join = if x % 64 < 2 { 0.35 } else { 1.0 };
+                    (0.5 + 0.32 * vnoise(fx, fy, 3.0, 61) + 0.08 * vnoise(fx, fy, 11.0, 67)) * join
+                }
             };
         }
     }
@@ -211,6 +232,8 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
         // Gentle: under a raking light a strong bump reads as static on the
         // flat plains, not as rock.
         Surface::Rock => 1.4,
+        // Barely-there: chrome is judged by its reflections, not its bumps.
+        Surface::Chrome => 0.6,
     };
     let at = |x: i32, y: i32| h[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
     let mut nbuf = vec![0u8; n * n * 4];
@@ -240,11 +263,19 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
                 // Matte stone: essentially dielectric, rough everywhere; the
                 // grey channel carries the mottling instead of the specular.
                 Surface::Rock => (0.04, (0.72 + 0.24 * hv).clamp(0.1, 0.96)),
+                // Full metal, polished; the joins stay a little duller so the
+                // panelling reads in the reflections.
+                Surface::Chrome => {
+                    let join = (x % 64) < 2;
+                    (0.98, if join { 0.5 } else { (0.10 + 0.16 * hv).clamp(0.06, 0.4) })
+                }
             };
             let grey = match kind {
                 // Compress the ribbon's albedo banding — the relief lives in
                 // the normal map; the color should stay sleek.
                 Surface::Ribbon => 0.5 + (hv - 0.5) * 0.5,
+                // Bright, even base: for metal the albedo IS the mirror tint.
+                Surface::Chrome => 0.8 + hv * 0.15,
                 _ => hv,
             };
             mbuf[o] = (grey * 255.0) as u8;
@@ -297,7 +328,13 @@ impl Lit {
             },
         )
         .expect("PBR material failed to compile");
-        Lit { mat, panel: bake(Surface::Panel), ribbon: bake(Surface::Ribbon), rock: bake(Surface::Rock) }
+        Lit {
+            mat,
+            panel: bake(Surface::Panel),
+            ribbon: bake(Surface::Ribbon),
+            rock: bake(Surface::Rock),
+            chrome: bake(Surface::Chrome),
+        }
     }
 }
 
@@ -314,6 +351,7 @@ pub fn bind(surface: Surface, p: &LitParams) {
             Surface::Panel => &lit.panel,
             Surface::Ribbon => &lit.ribbon,
             Surface::Rock => &lit.rock,
+            Surface::Chrome => &lit.chrome,
         };
         gl_use_material(&lit.mat);
         lit.mat.set_texture("NormalTex", ntex.clone());
@@ -332,4 +370,24 @@ pub fn bind(surface: Surface, p: &LitParams) {
 /// Restore the default material. Call after the lit mesh draw, before wires/HUD.
 pub fn unbind() {
     gl_use_default_material();
+}
+
+/// Fill per-vertex world normals by accumulating face normals — the standard
+/// prep for any mesh headed into [`bind`] (macroquad's draw helpers leave
+/// `normal` zeroed, and the lit shader needs a real frame to perturb).
+pub fn accumulate_normals(verts: &mut [Vertex], idx: &[u16]) {
+    let mut nrm = vec![Vec3::ZERO; verts.len()];
+    let mut i = 0;
+    while i + 2 < idx.len() {
+        let (a, b, c) = (idx[i] as usize, idx[i + 1] as usize, idx[i + 2] as usize);
+        let f = (verts[b].position - verts[a].position).cross(verts[c].position - verts[a].position);
+        nrm[a] += f;
+        nrm[b] += f;
+        nrm[c] += f;
+        i += 3;
+    }
+    for (v, n) in verts.iter_mut().zip(nrm) {
+        let u = n.normalize_or_zero();
+        v.normal = vec4(u.x, u.y, u.z, 0.0);
+    }
 }

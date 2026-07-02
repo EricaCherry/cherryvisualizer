@@ -34,8 +34,12 @@ use macroquad::prelude::*;
 use analysis::{features_at, Analyser, FFT_LEN, WAVE_LEN};
 use audio::AudioEngine;
 use export::{ExportSettings, Exporter};
+use modes::blob::Blob;
 use modes::breakout::Breakout;
+use modes::clouds::Clouds;
+use modes::jelly::Jelly;
 use modes::nebula::Nebula;
+use modes::phase::PhaseScope;
 use modes::radial::Radial;
 use modes::railshooter::RailShooter;
 use modes::scope::Scope;
@@ -51,6 +55,8 @@ use modes::surfer::Surfer;
 use modes::terrain::Terrain;
 use modes::tunnel::Tunnel;
 use modes::vinyl::Vinyl;
+use modes::vu::VuMeters;
+use modes::wavering::WaveRing;
 use modes::{Category, FrameCtx, Mode, Param, ParamKind};
 use postfx::PostFx;
 use track::Track;
@@ -60,7 +66,7 @@ const SHOT_FRAMES: u32 = 180;
 /// The mode registry — the single source of truth for the picker, the factory,
 /// and `MODE_COUNT`. Add a mode here (plus its `mod` line) and it appears
 /// everywhere; nothing else to keep in sync.
-const MODES: [fn() -> Box<dyn Mode>; 17] = [
+const MODES: [fn() -> Box<dyn Mode>; 23] = [
     || Box::new(Breakout::new()),
     || Box::new(Spectrum::new()),
     || Box::new(Scope::new()),
@@ -78,6 +84,12 @@ const MODES: [fn() -> Box<dyn Mode>; 17] = [
     || Box::new(Terrain::new()),
     || Box::new(Surfer::new()),
     || Box::new(RailShooter::new()),
+    || Box::new(WaveRing::new()),
+    || Box::new(PhaseScope::new()),
+    || Box::new(VuMeters::new()),
+    || Box::new(Clouds::new()),
+    || Box::new(Blob::new()),
+    || Box::new(Jelly::new()),
 ];
 const MODE_COUNT: usize = MODES.len();
 
@@ -307,7 +319,9 @@ fn print_help() {
     println!("  --res <720|1080|1440>    export/preview resolution (default 1080)");
     println!("  --fps <30|60>            export/preview frame rate (default 60)");
     println!("  --help, -h               show this help");
-    println!("\nModes: breakout, spectrum, oscilloscope, spectrogram, starfield, surfer");
+    println!("\nModes: breakout, surfer, rail shooter, spectrum, oscilloscope, spectrogram,");
+    println!("       starfield, tunnel, polar, nebula, vinyl, mirror, ring, galaxy, lava,");
+    println!("       pills, terrain, wave ring, phase, vu, clouds, blob, jellyfish");
 }
 
 enum LoadResult {
