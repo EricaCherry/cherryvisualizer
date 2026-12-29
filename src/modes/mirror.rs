@@ -6,9 +6,9 @@ use macroquad::prelude::*;
 
 use crate::analysis::N_BANDS;
 use crate::modes::{FrameCtx, Mode, Param};
-use crate::style::{grade, hash01, teal_deep, with_alpha};
+use crate::style::{grade, spec, teal_deep, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 pub struct Mirror {
     heights: [f32; N_BANDS],
@@ -18,7 +18,11 @@ pub struct Mirror {
 
 impl Mirror {
     pub fn new() -> Self {
-        Mirror { heights: [0.0; N_BANDS], height: 1.0, gap: 0.26 }
+        Mirror {
+            heights: [0.0; N_BANDS],
+            height: 1.0,
+            gap: 0.26,
+        }
     }
 }
 
@@ -61,25 +65,25 @@ impl Mode for Mirror {
     fn draw(&self, _ctx: &FrameCtx) {
         let v = View::fit_world(AW, AH);
         let cy = AH * 0.5;
-        let max_h = AH * 0.46 * self.height;
-        let margin = 0.3;
-        let slot = (AW - margin * 2.0) / N_BANDS as f32;
-        let fill = (1.0 - self.gap).clamp(0.2, 1.0);
-
+        let width = 14.6;
+        let slot = width / (2 * N_BANDS) as f32;
+        let bw = slot * (1. - self.gap);
         for i in 0..N_BANDS {
             let e = self.heights[i];
-            let jw = 1.0 + (hash01(i as i32 * 7 + 1) - 0.5) * 0.25;
-            let bw = (slot * fill * jw).max(0.04);
-            let bx = margin + i as f32 * slot + (slot - bw) * 0.5;
-            let h = (e * max_h).clamp(0.01, AH * 0.5 - 0.2); // stay on-screen
-
-            // Every bar coloured by its own level (energy = colour); no "hero".
-            let c = grade(0.12 + e * 0.82);
-            let a = 0.4 + 0.6 * e;
-            // Flat bar mirrored above and below the centre line — no white tips.
-            v.rect(bx, cy + h, bw, h * 2.0, with_alpha(c, a));
+            let h = (3.65 * self.height * e).clamp(0.05, 4.1);
+            let c = grade(0.42 + e * 0.49);
+            let center = with_alpha(spec(), 0.45 + e * 0.5);
+            for sign in [-1., 1.] {
+                let x = AW * 0.5 + sign * (i as f32 + 0.5) * slot - bw * 0.5;
+                v.ramp(x, cy + h, bw, h, c, center);
+                v.ramp(x, cy, bw, h, center, c);
+                for j in 1..(h / 0.16) as i32 {
+                    for y in [cy + 0.16 * j as f32, cy - 0.16 * j as f32] {
+                        v.rect(x, y, bw, 0.026, with_alpha(teal_deep(), 0.74));
+                    }
+                }
+            }
         }
-        // A faint centre line keeps the symmetry reading.
-        v.rect(0.0, cy + 0.012, AW, 0.024, with_alpha(teal_deep(), 0.4));
+        v.rect(0.6, cy + 0.015, AW - 1.2, 0.03, with_alpha(spec(), 0.82));
     }
 }

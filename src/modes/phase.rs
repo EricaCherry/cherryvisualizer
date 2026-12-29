@@ -1,17 +1,10 @@
-//! Phase Scope — a vectorscope orbit. Classic XY scopes plot left vs right; the
-//! track here is mono, so this uses the equally classic delay embedding: x is the
-//! signal now, y is the signal a few milliseconds ago. Tonal material traces
-//! slowly-precessing ellipses and figure-eights, noise fills a cloud, and kicks
-//! throw the beam wide. Rotated 45 degrees (like a real vectorscope's M/S axes)
-//! so correlated material reads as a level ellipse, not a diagonal streak.
-//! The phosphor persistence comes free from the feedback pipeline.
-
+//! Mid/side vectorscope for stereo tracks. A mono track uses delay embedding.
 use macroquad::prelude::*;
 
 use crate::modes::{FrameCtx, Mode, Param};
 use crate::style::{self, amber, grade, mix, spec, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 const POINTS: usize = 720;
 const SQRT_HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
@@ -23,7 +16,10 @@ pub struct PhaseScope {
 
 impl PhaseScope {
     pub fn new() -> Self {
-        PhaseScope { lag: 192.0, zoom: 1.4 }
+        PhaseScope {
+            lag: 192.0,
+            zoom: 1.4,
+        }
     }
 }
 
@@ -32,7 +28,7 @@ impl Mode for PhaseScope {
         "Phase Scope"
     }
     fn about(&self) -> &'static str {
-        "A vectorscope orbit — the signal against its own echo, tracing ellipses on a phosphor tube."
+        "Stereo mid/side vectorscope. Mono uses a delayed copy to trace the orbit."
     }
     fn trail(&self) -> f32 {
         0.16
@@ -40,13 +36,13 @@ impl Mode for PhaseScope {
 
     fn params(&self) -> Vec<Param> {
         vec![
-            Param::int("Lag", self.lag as i32, 32, 512),
+            Param::int("Mono lag", self.lag as i32, 32, 512),
             Param::float("Zoom", self.zoom, 0.5, 2.6),
         ]
     }
     fn set_param(&mut self, name: &str, v: f32) {
         match name {
-            "Lag" => self.lag = v,
+            "Mono lag" => self.lag = v,
             "Zoom" => self.zoom = v,
             _ => {}
         }
@@ -66,36 +62,73 @@ impl Mode for PhaseScope {
         let scale = 2.6 * self.zoom;
         let lim = AH * 0.5 - 0.35; // keep the beam inside the frame
 
-        // Graticule: a faint circle + crosshair, like a scope's etched screen.
-        let gr = with_alpha(style::teal_deep(), 0.5);
-        let segs = 48;
-        for k in 0..segs {
-            let a0 = k as f32 / segs as f32 * std::f32::consts::TAU;
-            let a1 = (k + 1) as f32 / segs as f32 * std::f32::consts::TAU;
-            let rr = 2.6;
-            v.line(cx + a0.cos() * rr, cy + a0.sin() * rr, cx + a1.cos() * rr, cy + a1.sin() * rr, v.s(0.015), gr);
+        for radius in [0.9, 1.8, 2.7, 3.6] {
+            v.dial(cx, cy, radius, 0.016, with_alpha(style::teal(), 0.21));
         }
-        v.line(cx - 3.1, cy, cx + 3.1, cy, v.s(0.012), gr);
-        v.line(cx, cy - 3.1, cx, cy + 3.1, v.s(0.012), gr);
-
+        for k in 0..72 {
+            let angle = k as f32 * std::f32::consts::TAU / 72.;
+            let (sy, sx) = angle.sin_cos();
+            let r = if k % 9 == 0 {
+                0.
+            } else if k % 3 == 0 {
+                3.35
+            } else {
+                3.5
+            };
+            v.line(
+                cx + sx * r,
+                cy + sy * r,
+                cx + sx * 3.6,
+                cy + sy * 3.6,
+                1.,
+                with_alpha(style::teal(), 0.33),
+            );
+        }
+        for (x, y, name) in [
+            (-2.8, 2.8, "L"),
+            (2.8, 2.8, "R"),
+            (0., 3.95, "M"),
+            (3.95, 0., "S"),
+        ] {
+            v.label(cx + x, cy + y, name, 0.23, with_alpha(spec(), 0.74));
+        }
+        let center = (ctx.time * ctx.track.sr as f32).round() as isize;
+        let gain = ctx.track.profile.analysis_gain;
         // The orbit: signal vs its echo, rotated onto the M/S axes. Two passes —
         // a wide soft halo under a hot core — give the trace a phosphor body.
         let e = (feat.rms * 1.1).min(1.0);
-        let beam = grade(0.42 + e * 0.5);
+        let beam = grade(0.43 + e * 0.24);
         let mut prev: Option<(f32, f32)> = None;
         let mut head = (cx, cy);
         for k in 0..n {
-            let a = wave[k];
-            let b = wave[k + lag];
-            let mx = ((a + b) * SQRT_HALF * scale).clamp(-lim, lim);
-            let my = ((b - a) * SQRT_HALF * scale).clamp(-lim, lim);
+            let (a, b) = if let Some(lr) = &ctx.track.stereo {
+                let frame = center + k as isize - (n / 2) as isize;
+                if frame < 0 || frame as usize >= lr.len() / 2 {
+                    (0., 0.)
+                } else {
+                    let i = frame as usize * 2;
+                    (lr[i] * gain, lr[i + 1] * gain)
+                }
+            } else {
+                let i = k + (wave.len() - lag - n) / 2;
+                (wave[i], wave[i + lag])
+            };
+            let mx = ((b - a) * SQRT_HALF * scale).clamp(-lim, lim);
+            let my = ((a + b) * SQRT_HALF * scale).clamp(-lim, lim);
             let (x, y) = (cx + mx, cy + my);
             if let Some((px, py)) = prev {
                 // Faster beam = dimmer trace (CRT physics) — long throws thin out.
                 let dist = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
                 let al = (0.95 - dist * 0.45).clamp(0.22, 0.95);
                 v.line(px, py, x, y, v.s(0.10), with_alpha(beam, al * 0.38));
-                v.line(px, py, x, y, v.s(0.042), with_alpha(mix(beam, spec(), 0.3), al));
+                v.line(
+                    px,
+                    py,
+                    x,
+                    y,
+                    v.s(0.042),
+                    with_alpha(mix(beam, spec(), 0.3), al),
+                );
             }
             prev = Some((x, y));
             head = (x, y);

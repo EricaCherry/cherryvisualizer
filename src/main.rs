@@ -1,20 +1,14 @@
 //! Cherry Visualizer — a native, modular music visualizer with a desktop UI.
 //!
-//! The window has a normal application chrome (egui): a menu bar, a tabbed
-//! sidebar (Modes / Settings / Library / Export), and a transport bar with a
-//! seek slider and volume. The visualizer renders in the central viewport; the
-//! UI is painted on top.
-//!
-//! CLI: `cherry [--file <audio>]`
-//!      `cherry --shot [breakout|surfer] [--file <audio>]`  -> renders 180
-//!      frames headlessly (no UI), saves shot-<mode>.png, exits.
-//!      `cherry --gen-wav <path>`  -> writes a small test WAV and exits.
+//! The desktop controls reserve a dedicated 16:9 stage for the same renderer
+//! used for video, still captures and interactive playback. See --help.
 
 // DSP/draw loops here index several arrays in lockstep; the iterator+zip
 // rewrites this lint suggests read worse than the indices.
 #![allow(clippy::needless_range_loop)]
 
 mod analysis;
+mod atmosphere;
 mod audio;
 mod config;
 mod export;
@@ -23,34 +17,34 @@ mod modes;
 mod postfx;
 mod style;
 mod track;
+mod ui;
 mod view;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use egui_macroquad::egui;
 use macroquad::prelude::*;
 
-use analysis::{features_at, Analyser, FFT_LEN, WAVE_LEN};
+use analysis::{Analyser, FFT_LEN, features_at, waveform};
 use audio::AudioEngine;
 use export::{ExportSettings, Exporter};
 use modes::blob::Blob;
 use modes::breakout::Breakout;
 use modes::clouds::Clouds;
+use modes::galaxy::Galaxy;
 use modes::jelly::Jelly;
+use modes::lava::Lava;
+use modes::mirror::Mirror;
 use modes::nebula::Nebula;
 use modes::phase::PhaseScope;
+use modes::pills::Pills;
 use modes::radial::Radial;
 use modes::railshooter::RailShooter;
+use modes::ring::RingFire;
 use modes::scope::Scope;
 use modes::spectrogram::Spectrogram;
 use modes::spectrum::Spectrum;
 use modes::starfield::Starfield;
-use modes::galaxy::Galaxy;
-use modes::lava::Lava;
-use modes::mirror::Mirror;
-use modes::pills::Pills;
-use modes::ring::RingFire;
 use modes::surfer::Surfer;
 use modes::terrain::Terrain;
 use modes::tunnel::Tunnel;
@@ -68,6 +62,7 @@ const SHOT_FRAMES: u32 = 180;
 /// everywhere; nothing else to keep in sync.
 const MODES: [fn() -> Box<dyn Mode>; 23] = [
     || Box::new(Breakout::new()),
+    || Box::new(Galaxy::new()),
     || Box::new(Spectrum::new()),
     || Box::new(Scope::new()),
     || Box::new(Spectrogram::new()),
@@ -78,7 +73,6 @@ const MODES: [fn() -> Box<dyn Mode>; 23] = [
     || Box::new(Vinyl::new()),
     || Box::new(Mirror::new()),
     || Box::new(RingFire::new()),
-    || Box::new(Galaxy::new()),
     || Box::new(Lava::new()),
     || Box::new(Pills::new()),
     || Box::new(Terrain::new()),
@@ -96,8 +90,10 @@ const MODE_COUNT: usize = MODES.len();
 /// Picker groups, in display order: the game-likes lead, then the traditional
 /// visualizers. Shared by the Modes tab AND Tab-key cycling so the keyboard
 /// walks the exact sequence the sidebar shows.
-const GROUPS: [(Category, &str); 2] =
-    [(Category::Game, "Game-likes"), (Category::Visualizer, "Visualizers")];
+const GROUPS: [(Category, &str); 2] = [
+    (Category::Game, "Games"),
+    (Category::Visualizer, "Visualizers"),
+];
 
 /// The mode after `sel` in the picker's DISPLAYED order (groups first, registry
 /// order within each group).
@@ -145,8 +141,20 @@ fn live_cfg(cfg: &config::Config, audio: &AudioEngine, ui: &UiState) -> config::
 
 /// Install the four custom-theme anchor colors as the Custom palette.
 fn apply_custom(a: [[u8; 3]; 4]) {
-    let col = |c: [u8; 3]| Color::new(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0);
-    style::set_custom(style::palette_from_anchors(col(a[0]), col(a[1]), col(a[2]), col(a[3])));
+    let col = |c: [u8; 3]| {
+        Color::new(
+            c[0] as f32 / 255.0,
+            c[1] as f32 / 255.0,
+            c[2] as f32 / 255.0,
+            1.0,
+        )
+    };
+    style::set_custom(style::palette_from_anchors(
+        col(a[0]),
+        col(a[1]),
+        col(a[2]),
+        col(a[3]),
+    ));
 }
 
 fn window_conf() -> macroquad::conf::Conf {
@@ -169,8 +177,8 @@ fn window_conf() -> macroquad::conf::Conf {
     }
 }
 
-/// The taskbar/alt-tab icon, painted procedurally (no asset): two deep-red
-/// cherries with cream speculars hanging from a small green stem.
+/// The taskbar/alt-tab icon, painted procedurally (no asset): the same
+/// cherry and pearl mark used in the desktop header.
 fn cherry_icon() -> miniquad::conf::Icon {
     fn draw(s: usize) -> Vec<u8> {
         let mut px = vec![0u8; s * s * 4];
@@ -200,16 +208,17 @@ fn cherry_icon() -> miniquad::conf::Icon {
                 // stems first (cherries overlap them at the join)
                 for (cx, cy) in cherries {
                     let d = seg(u, v, top_x, top_y, cx, cy - 0.16);
-                    put([0.36, 0.52, 0.30], cov(d, 0.05));
+                    put([0.91, 0.90, 0.98], cov(d, 0.05));
                 }
                 // leaf at the stem top
-                let dl = ((u - top_x - 0.09).powi(2) * 3.2 + (v - top_y - 0.03).powi(2) * 8.0).sqrt();
-                put([0.42, 0.60, 0.34], cov(dl, 0.16));
+                let dl =
+                    ((u - top_x - 0.09).powi(2) * 3.2 + (v - top_y - 0.03).powi(2) * 8.0).sqrt();
+                put([1., 0.35, 0.55], cov(dl, 0.16));
                 for (cx, cy) in cherries {
                     let d = ((u - cx).powi(2) + (v - cy).powi(2)).sqrt();
                     // body shaded darker toward the lower right
-                    let shade = 1.0 - ((u - cx) + (v - cy) + 0.3).clamp(0.0, 0.6);
-                    put([0.78 * shade, 0.16 * shade, 0.22 * shade], cov(d, 0.21));
+                    let shade = 1.0 - ((u - cx) + (v - cy) + 0.1).clamp(0.0, 0.4) * 0.54;
+                    put([shade, 0.25 * shade, 0.48 * shade], cov(d, 0.21));
                     // cream specular, offset to the key light
                     let ds = ((u - cx + 0.07).powi(2) + (v - cy + 0.08).powi(2)).sqrt();
                     put([0.93, 0.89, 0.81], cov(ds, 0.055));
@@ -305,17 +314,20 @@ fn parse_args() -> Args {
 }
 
 fn print_help() {
-    println!("Cherry Visualizer — a native music visualizer where the audio plays the game.\n");
-    println!("USAGE:\n  cherry [--file <audio>]            launch the desktop app\n");
+    println!(
+        "Cherry Visualizer v{} — a native music visualizer where the audio plays the game.\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("USAGE:\n  cherry-visualizer [--file <audio>]            launch the desktop app\n");
     println!("OPTIONS:");
     println!("  --file <path>            open an audio file (mp3/wav/flac/ogg/m4a)");
     println!("  --mode <tag>             start on the mode whose name contains <tag>");
     println!("  --export <out.mp4>       render the selected mode to a video, then exit");
-    println!("  --export-frame <mode>    dump one 1080p PNG of <mode>, then exit");
+    println!("  --export-frame <mode>    dump one PNG of <mode>, then exit");
     println!("  --bench [mode]           time update+draw per mode, print a table, exit");
     println!("  --shot <mode|ui>         render a headless PNG (dev), then exit");
     println!("  --gen-wav <path>         write a small test WAV, then exit");
-    println!("  --theme <0-5>            color theme (Dusk Encom/Sunset/Nyx/Oil/Forest/Ember)");
+    println!("  --theme <index>          color theme by index (0 = Cherry Ice)");
     println!("  --res <720|1080|1440>    export/preview resolution (default 1080)");
     println!("  --fps <30|60>            export/preview frame rate (default 60)");
     println!("  --help, -h               show this help");
@@ -431,7 +443,7 @@ struct UiData {
     fps: i32,
     modes: Vec<(&'static str, &'static str, Category)>,
     sel: usize,
-    active: bool,
+    audio_available: bool,
     params: Vec<Param>,
     themes: Vec<&'static str>,
     theme: usize,
@@ -446,8 +458,8 @@ struct UiData {
 /// UI-owned state that persists across frames.
 struct UiState {
     tab: Tab,
-    seeking: bool,
-    seek_value: f32,
+    viewport: Rect,
+    muted_volume: f32,
     about_open: bool,
     sidebar: bool,
     export_res: u32,
@@ -493,24 +505,29 @@ async fn main() {
     let mut audio = AudioEngine::new(!(headless || cli_export));
     let mut analyser = Analyser::new(FFT_LEN);
     let mut modes: Vec<Box<dyn Mode>> = (0..MODE_COUNT).map(make_mode).collect();
-    // For --shot/--export-frame, pick the mode whose name contains the tag.
-    let tag = args.shot.clone().or_else(|| args.export_frame.clone());
-    let mut sel = match tag.as_deref() {
-        Some(t) if t != "ui" => {
-            modes.iter().position(|m| m.name().to_lowercase().contains(t)).unwrap_or(0)
-        }
-        _ => 0,
+    let tag = args
+        .shot
+        .as_ref()
+        .filter(|s| s.as_str() != "ui")
+        .or(args.export_frame.as_ref())
+        .or(args.mode.as_ref());
+    let mut sel = if let Some(tag) = tag {
+        let tag = tag.to_lowercase();
+        modes
+            .iter()
+            .position(|m| m.name().eq_ignore_ascii_case(&tag))
+            .or_else(|| {
+                modes
+                    .iter()
+                    .position(|m| m.name().to_lowercase().contains(&tag))
+            })
+            .unwrap_or_else(|| {
+                eprintln!("Unknown mode '{tag}'. See --help.");
+                std::process::exit(2)
+            })
+    } else {
+        modes.iter().position(|m| m.name() == "Galaxy").unwrap_or(0)
     };
-    // `--mode <tag>` picks the starting mode — and, with `--export`, WHICH mode
-    // the CLI renders (previously the CLI could only export the first one).
-    if tag.is_none()
-        && let Some(m) = &args.mode {
-            let ml = m.to_lowercase();
-            match modes.iter().position(|x| x.name().to_lowercase().contains(&ml)) {
-                Some(i) => sel = i,
-                None => eprintln!("cherry: no mode matching '{m}' (see --help)"),
-            }
-        }
 
     // Persisted settings (theme/volume/chrome/recents). Interactive runs and
     // real --export renders read them (the video should match what the user
@@ -518,7 +535,11 @@ async fn main() {
     // entirely so captures are reproducible across machines. Only interactive
     // runs ever write.
     let dev_capture = headless || args.export_frame.is_some() || args.bench.is_some();
-    let mut cfg = if dev_capture { config::Config::default() } else { config::load() };
+    let mut cfg = if dev_capture {
+        config::Config::default()
+    } else {
+        config::load()
+    };
     let persist = !(headless || cli_export);
     audio.set_volume(cfg.volume);
     apply_custom(cfg.custom);
@@ -526,6 +547,7 @@ async fn main() {
     if let Some(f) = &args.file {
         if let Err(e) = audio.load_file(f) {
             eprintln!("could not load {}: {e}", f.display());
+            std::process::exit(1);
         } else if persist {
             cfg.touch_recent(f);
             config::save(&cfg);
@@ -535,10 +557,8 @@ async fn main() {
         m.reset(audio.track());
     }
 
-    // Interactive launch starts BLANK — no mode runs until the user picks one,
-    // opens a file, or hits play. CLI render paths and a --file launch are active.
-    let mut active = headless || cli_export || args.file.is_some();
-    if !active {
+    // A still preview on launch, without playing audio until requested.
+    if persist && args.file.is_none() {
         audio.set_paused(true);
     }
 
@@ -550,10 +570,15 @@ async fn main() {
         (None, true) => {}
     }
 
-    let export_settings = settings_from(args.res.unwrap_or(1080), args.fps.unwrap_or(60));
+    let export_settings = settings_from(
+        args.res.unwrap_or(1080),
+        args.fps.unwrap_or(60).clamp(1, 120),
+    );
 
     let mut window = vec![0.0f32; FFT_LEN];
-    let mut last_t = 0.0f32;
+    let mut last_t = -1.0 / 60.0;
+    let mut refresh = true;
+    let mut resume_after_export = false;
     let mut frame = 0u32;
     let mut fullscreen = false;
     let mut loading: Option<LoadJob> = None;
@@ -564,14 +589,15 @@ async fn main() {
     let mut export_status = String::new();
     // Headless CLI export (created lazily on the first frame so GL is ready).
     let mut cli_exporter: Option<Exporter> = None;
+    let mut last_progress = 0;
     // The "alive" feedback pipeline (lazily sized to the window).
     let mut postfx: Option<PostFx> = None;
     // Settings are persisted on a ~1s debounce (volume drags coalesce).
     let mut cfg_timer = 0.0f32;
     let mut ui = UiState {
         tab: Tab::Modes,
-        seeking: false,
-        seek_value: 0.0,
+        viewport: Rect::default(),
+        muted_volume: 0.85,
         about_open: false,
         sidebar: cfg.sidebar,
         export_res: cfg.export_res,
@@ -599,15 +625,32 @@ async fn main() {
         let frames = 400u32;
         let warmup = 30u32;
         let dt = 1.0 / 60.0;
-        println!("{:<14}{:>10}{:>10}{:>10}{:>9}", "mode", "upd ms", "draw ms", "p95 ms", "est fps");
+        println!(
+            "{:<14}{:>10}{:>10}{:>10}{:>9}",
+            "mode", "upd ms", "draw ms", "p95 ms", "est fps"
+        );
         for &mi in &which {
+            analyser.reset();
             modes[mi].reset(audio.track());
             let mut upd_sum = 0.0f64;
             let mut draws: Vec<f64> = Vec::with_capacity(frames as usize);
             for f in 0..frames + warmup {
                 let t = f as f32 * dt;
-                let feat = features_at(&mut analyser, audio.track(), &mut window, t, (t - dt).max(0.0), dt);
-                let ctx = FrameCtx { wave: &window[..WAVE_LEN], feat: &feat, track: audio.track(), time: t, dt };
+                let feat = features_at(
+                    &mut analyser,
+                    audio.track(),
+                    &mut window,
+                    t,
+                    (t - dt).max(0.0),
+                    dt,
+                );
+                let ctx = FrameCtx {
+                    wave: waveform(&window),
+                    feat: &feat,
+                    track: audio.track(),
+                    time: t,
+                    dt,
+                };
                 let t0 = std::time::Instant::now();
                 modes[mi].update(&ctx);
                 let t1 = std::time::Instant::now();
@@ -641,18 +684,28 @@ async fn main() {
     }
 
     loop {
-        let dt = if headless { 1.0 / 60.0 } else { get_frame_time().min(0.05) };
+        let dt = if headless {
+            1.0 / 60.0
+        } else {
+            get_frame_time().min(0.05)
+        };
 
         // With prevent_quit() armed, closing the window surfaces here instead
         // of killing the process — save the live settings, then really quit.
         if persist && is_quit_requested() {
+            if let Some(e) = exporter.take() {
+                e.cancel();
+            }
             config::save(&live_cfg(&cfg, &audio, &ui));
             std::process::exit(0);
         }
 
         // ---- headless CLI: one-shot PNG of a single frame (dev orientation) --
         if args.export_frame.is_some() {
-            let frame = std::env::var("CHERRY_FRAME").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+            let frame = std::env::var("CHERRY_FRAME")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
             let img = export::render_preview(export_settings, make_mode(sel), audio.track(), frame);
             img.export_png("export-frame.png");
             println!("wrote export-frame.png ({}x{})", img.width, img.height);
@@ -685,8 +738,17 @@ async fn main() {
                         std::process::exit(1);
                     }
                     None => {
-                        if exp.frames_done() % export_settings.fps == 0 {
-                            println!("  {:.0}%  ({}/{})", exp.progress() * 100.0, exp.frames_done(), exp.total());
+                        let done = exp.frames_done();
+                        if done != last_progress
+                            && (done == exp.total() || done - last_progress >= export_settings.fps)
+                        {
+                            last_progress = done;
+                            println!(
+                                "  {:.0}%  ({}/{})",
+                                exp.progress() * 100.0,
+                                exp.frames_done(),
+                                exp.total()
+                            );
                         }
                     }
                 }
@@ -707,12 +769,13 @@ async fn main() {
                 }
                 Ok(LoadResult::Loaded(t, path)) => {
                     audio.set_track(t);
-                    audio.restart();
+                    audio.set_paused(false);
                     for m in modes.iter_mut() {
                         m.reset(audio.track());
                     }
-                    last_t = 0.0;
-                    active = true; // opening a file starts the visualizer
+                    last_t = -1.0 / 60.0;
+                    analyser.reset();
+                    refresh = true;
                     if let Some(p) = postfx.as_mut() {
                         p.reset();
                     }
@@ -747,6 +810,7 @@ async fn main() {
                     match Exporter::start(settings, m, audio.track(), path) {
                         Ok(e) => {
                             exporter = Some(e);
+                            resume_after_export = !audio.is_paused();
                             audio.set_paused(true);
                             export_status = "Rendering…".into();
                         }
@@ -784,38 +848,55 @@ async fn main() {
                 dur: audio.duration(),
                 paused: audio.is_paused(),
                 volume: audio.volume(),
-                fps: (1.0 / dt.max(1e-4)) as i32,
-                modes: modes.iter().map(|m| (m.name(), m.about(), m.category())).collect(),
+                fps: (1.0 / dt.max(1e-4)).round() as i32,
+                modes: modes
+                    .iter()
+                    .map(|m| (m.name(), m.about(), m.category()))
+                    .collect(),
                 sel,
-                active,
+                audio_available: audio.available() || headless,
                 params: modes[sel].params(),
                 themes: style::theme_names(),
                 theme: style::current_theme(),
                 loading: loading.is_some(),
-                exporting: exporter.is_some(),
+                exporting: exporter.is_some() || save_dialog.is_some(),
                 export_progress: exporter.as_ref().map_or(0.0, |e| e.progress()),
                 export_status: export_status.clone(),
                 recent: cfg.recent.clone(),
             };
             let mut actions: Vec<Action> = Vec::new();
+            let mut cycle_mode = false;
             egui_macroquad::ui(|ctx| {
-                build_ui(ctx, &data, &mut ui, &mut actions);
-                wants_kb = ctx.wants_keyboard_input();
+                ui::build(
+                    ctx,
+                    &data,
+                    &mut ui,
+                    &mut actions,
+                    &audio.track().profile,
+                    fullscreen,
+                );
+                cycle_mode |= ui::take_mode_shortcut(ctx);
+                wants_kb = ctx.wants_keyboard_input() || ctx.memory(|m| m.any_popup_open());
             });
 
-            // keyboard shortcuts (only when egui isn't capturing the keyboard)
+            if cycle_mode {
+                actions.push(Action::SelectMode(next_mode(&modes, sel)));
+            }
+            // Other shortcuts respect focused widgets.
             if !wants_kb {
+                if is_key_pressed(KeyCode::O)
+                    && (is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl))
+                {
+                    actions.push(Action::OpenFile);
+                }
                 if is_key_pressed(KeyCode::Space) {
                     actions.push(Action::TogglePause);
                 }
-                if is_key_pressed(KeyCode::F) {
+                if is_key_pressed(KeyCode::F) || (fullscreen && is_key_pressed(KeyCode::Escape)) {
                     actions.push(Action::ToggleFullscreen);
                 }
                 if is_key_pressed(KeyCode::R) {
                     actions.push(Action::RestartMode);
-                }
-                if is_key_pressed(KeyCode::Tab) {
-                    actions.push(Action::SelectMode(if active { next_mode(&modes, sel) } else { sel }));
                 }
                 if is_key_pressed(KeyCode::Right) {
                     actions.push(Action::Seek((audio.position() + 5.0).min(audio.duration())));
@@ -834,14 +915,32 @@ async fn main() {
             // Drag-and-drop: the first audio file dropped on the window loads.
             if loading.is_none() && exporter.is_none() && save_dialog.is_none() {
                 let dropped = get_dropped_files();
-                if let Some(p) = dropped.iter().filter_map(|f| f.path.clone()).find(|p| is_audio(p)) {
+                if let Some(p) = dropped
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .find(|p| is_audio(p))
+                {
                     loading = Some(spawn_load(p));
                 } else if !dropped.is_empty() {
-                    ui.banner = Some(("Drop an audio file: mp3 · wav · flac · ogg · m4a".into(), 5.0));
+                    ui.banner = Some((
+                        "Drop an audio file: mp3 · wav · flac · ogg · m4a".into(),
+                        5.0,
+                    ));
                 }
             }
 
             for a in actions {
+                if (exporter.is_some() || save_dialog.is_some())
+                    && !matches!(
+                        a,
+                        Action::CancelExport
+                            | Action::Quit
+                            | Action::ToggleFullscreen
+                            | Action::ShowAbout
+                    )
+                {
+                    continue;
+                }
                 match a {
                     Action::OpenFile => {
                         // Don't swap the track out from under an active export
@@ -856,6 +955,9 @@ async fn main() {
                         }
                     }
                     Action::Quit => {
+                        if let Some(e) = exporter.take() {
+                            e.cancel();
+                        }
                         if persist {
                             config::save(&live_cfg(&cfg, &audio, &ui));
                         }
@@ -868,20 +970,28 @@ async fn main() {
                     Action::ShowAbout => ui.about_open = true,
                     Action::SelectMode(i) => {
                         sel = i;
-                        active = true;
+                        refresh = true;
                         modes[sel].reset(audio.track());
                         if let Some(p) = postfx.as_mut() {
                             p.reset();
                         }
                     }
-                    Action::SetParam(name, v) => modes[sel].set_param(name, v),
+                    Action::SetParam(name, v) => {
+                        modes[sel].set_param(name, v);
+                        refresh = true;
+                        if let Some(p) = postfx.as_mut() {
+                            p.reset();
+                        }
+                    }
                     Action::TogglePause => {
-                        active = true; // play also starts the visualizer on a blank launch
                         audio.toggle_pause();
                     }
                     Action::Seek(t) => {
                         audio.seek(t);
                         last_t = t;
+                        refresh = true;
+                        modes[sel].reset(audio.track());
+                        analyser.reset();
                         if let Some(p) = postfx.as_mut() {
                             p.reset();
                         }
@@ -890,7 +1000,9 @@ async fn main() {
                     Action::RestartMode => {
                         audio.restart();
                         modes[sel].reset(audio.track());
-                        last_t = 0.0;
+                        last_t = -1.0 / 60.0;
+                        refresh = true;
+                        analyser.reset();
                         if let Some(p) = postfx.as_mut() {
                             p.reset();
                         }
@@ -921,7 +1033,7 @@ async fn main() {
                         if let Some(e) = exporter.take() {
                             e.cancel(); // tears down ffmpeg AND sweeps the partial MP4
                         }
-                        audio.set_paused(false);
+                        audio.set_paused(!resume_after_export);
                         export_status = "Export cancelled.".into();
                     }
                 }
@@ -948,13 +1060,13 @@ async fn main() {
                 Some(Ok(p)) => {
                     export_status = format!("Saved {}", p.display());
                     exporter = None;
-                    audio.set_paused(false);
+                    audio.set_paused(!resume_after_export);
                 }
                 Some(Err(e)) => {
                     ui.banner = Some((format!("Export failed: {e}"), 7.0));
                     export_status = format!("Export failed: {e}");
                     exporter = None;
-                    audio.set_paused(false);
+                    audio.set_paused(!resume_after_export);
                 }
                 None => {
                     let e = exporter.as_ref().unwrap();
@@ -966,38 +1078,57 @@ async fn main() {
                     );
                 }
             }
-        } else if active {
-            audio.tick(dt);
+        } else {
+            audio.tick(if headless { dt } else { get_frame_time() });
             let t = audio.position();
-            // Rewind guard stays at the call site (it resets the mode on loop).
             if t < last_t {
-                last_t = 0.0;
+                last_t = -1.0 / 60.0;
                 modes[sel].reset(audio.track());
-                if let Some(p) = postfx.as_mut() {
-                    p.reset();
+                analyser.reset();
+                refresh = true;
+                if let Some(fx) = postfx.as_mut() {
+                    fx.reset();
                 }
             }
-            let feat = features_at(&mut analyser, audio.track(), &mut window, t, last_t, dt);
+            let step = if refresh {
+                1. / 60.
+            } else {
+                (t - last_t).clamp(0., 0.1)
+            };
+            let feat = features_at(&mut analyser, audio.track(), &mut window, t, last_t, step);
             last_t = t;
-
-            let ctx = FrameCtx { wave: &window[..WAVE_LEN], feat: &feat, track: audio.track(), time: t, dt };
-            if !audio.is_paused() {
+            let ctx = FrameCtx {
+                wave: waveform(&window),
+                feat: &feat,
+                track: audio.track(),
+                time: t,
+                dt: step,
+            };
+            if step > 0.0 {
                 modes[sel].update(&ctx);
             }
-            if modes[sel].own_background() {
-                modes[sel].draw(&ctx); // Surfer: paints its own sky, drawn direct
+            refresh = false;
+            let bounds = if (headless && !ui_shot) || fullscreen {
+                Rect::new(0., 0., screen_width(), screen_height())
             } else {
-                // Everything else goes through the feedback pipeline.
-                let (sw, sh) = (screen_width() as u32, screen_height() as u32);
-                if postfx.as_ref().map(PostFx::size) != Some((sw, sh)) {
-                    postfx = Some(PostFx::new(sw, sh));
-                }
-                postfx.as_mut().unwrap().render(&*modes[sel], &ctx, None);
+                ui.viewport
+            };
+            let scale = (bounds.w / 16.).min(bounds.h / 9.).max(1.);
+            let (w, h) = ((scale * 16.).round(), (scale * 9.).round());
+            let rect = Rect::new(
+                (bounds.x + (bounds.w - w) * 0.5).round(),
+                (bounds.y + (bounds.h - h) * 0.5).round(),
+                w,
+                h,
+            );
+            let size = (w as u32, h as u32);
+            if postfx.as_ref().map(PostFx::size) != Some(size) {
+                postfx = Some(PostFx::new(size.0, size.1));
             }
-        } else {
-            // Blank startup — just the chrome over a dark canvas until a mode runs.
-            set_default_camera();
-            clear_background(style::ink());
+            postfx
+                .as_mut()
+                .unwrap()
+                .render(&*modes[sel], &ctx, None, rect);
         }
 
         // ---- paint UI on top, or capture a headless shot ------------------
@@ -1010,7 +1141,10 @@ async fn main() {
                 let name = if ui_shot {
                     "shot-ui.png".to_string()
                 } else {
-                    format!("shot-{}.png", modes[sel].name().to_lowercase().replace(' ', "-"))
+                    format!(
+                        "shot-{}.png",
+                        modes[sel].name().to_lowercase().replace(' ', "-")
+                    )
                 };
                 opaque(get_screen_data()).export_png(&name);
                 println!("wrote {name}");
@@ -1018,412 +1152,10 @@ async fn main() {
             }
         }
 
+        if persist && audio.is_paused() && exporter.is_none() {
+            // Avoid pegging the GPU while the preview is parked.
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
         next_frame().await
     }
-}
-
-/// egui theme keyed to the "Dusk Encom" palette so the app shell matches the
-/// canvas (no default IDE-grey panels or blue selection).
-fn cherry_visuals() -> egui::Visuals {
-    use egui::Color32;
-    let ink = Color32::from_rgb(11, 16, 20);
-    let slate = Color32::from_rgb(17, 24, 29);
-    let teal = Color32::from_rgb(63, 154, 160);
-    let amber = Color32::from_rgb(224, 138, 60);
-    let cream = Color32::from_rgb(236, 227, 207);
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = slate;
-    v.window_fill = ink;
-    v.faint_bg_color = ink;
-    v.extreme_bg_color = ink;
-    v.override_text_color = Some(cream);
-    v.hyperlink_color = teal;
-    v.selection.bg_fill = teal.linear_multiply(0.45);
-    v.selection.stroke = egui::Stroke::new(1.0, teal);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(34, 48, 52);
-    v.widgets.active.weak_bg_fill = amber;
-    v.widgets.active.bg_fill = amber;
-    v
-}
-
-fn build_ui(ctx: &egui::Context, data: &UiData, ui: &mut UiState, actions: &mut Vec<Action>) {
-    ctx.set_visuals(cherry_visuals());
-    // ---- menu bar ---------------------------------------------------------
-    egui::TopBottomPanel::top("menu_bar").show(ctx, |bar| {
-        egui::menu::bar(bar, |bar| {
-            bar.menu_button("File", |m| {
-                if m.button("Open audio file…").clicked() {
-                    actions.push(Action::OpenFile);
-                    m.close_menu();
-                }
-                m.separator();
-                if m.button("Quit").clicked() {
-                    actions.push(Action::Quit);
-                    m.close_menu();
-                }
-            });
-            bar.menu_button("View", |m| {
-                m.checkbox(&mut ui.sidebar, "Sidebar");
-                if m.button("Toggle fullscreen").clicked() {
-                    actions.push(Action::ToggleFullscreen);
-                    m.close_menu();
-                }
-            });
-            bar.menu_button("Help", |m| {
-                if m.button("About Cherry Visualizer").clicked() {
-                    actions.push(Action::ShowAbout);
-                    m.close_menu();
-                }
-            });
-            bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
-                // Surface export progress everywhere, not just on the Export tab.
-                if data.exporting {
-                    r.add(egui::ProgressBar::new(data.export_progress).desired_width(120.0).show_percentage());
-                    r.label(egui::RichText::new("Exporting").strong());
-                } else {
-                    r.label(egui::RichText::new(format!("{} fps", data.fps)).weak());
-                }
-            });
-        });
-    });
-
-    // ---- transport bar (bottom) ------------------------------------------
-    egui::TopBottomPanel::bottom("transport").show(ctx, |t| {
-        t.add_space(2.0);
-        t.horizontal(|h| {
-            if h.button(if data.paused { "  Play  " } else { "  Pause " }).clicked() {
-                actions.push(Action::TogglePause);
-            }
-            h.label(fmt_time(if ui.seeking { ui.seek_value } else { data.pos }));
-
-            // seek slider takes the remaining width minus the time + volume
-            let mut sv = if ui.seeking { ui.seek_value } else { data.pos };
-            let resp = h.add_sized(
-                [h.available_width() - 210.0, 18.0],
-                egui::Slider::new(&mut sv, 0.0..=data.dur.max(0.1)).show_value(false),
-            );
-            if resp.dragged() {
-                ui.seeking = true;
-                ui.seek_value = sv;
-            }
-            if resp.drag_stopped() {
-                actions.push(Action::Seek(sv));
-                ui.seeking = false;
-            }
-            h.label(fmt_time(data.dur));
-
-            h.separator();
-            h.label("Vol");
-            let mut vol = data.volume;
-            if h
-                .add_sized([110.0, 18.0], egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false))
-                .changed()
-            {
-                actions.push(Action::SetVolume(vol));
-            }
-        });
-        t.add_space(2.0);
-    });
-
-    // ---- sidebar (tabs + content) ----------------------------------------
-    if ui.sidebar {
-        egui::SidePanel::left("sidebar")
-            .resizable(true)
-            .default_width(290.0)
-            .min_width(220.0)
-            // Slightly translucent so the full-frame visual reads through the
-            // chrome instead of looking hard-cropped on the left.
-            .frame(
-                egui::Frame::side_top_panel(&ctx.style())
-                    .fill(egui::Color32::from_rgba_unmultiplied(15, 21, 26, 206)),
-            )
-            .show(ctx, |s| {
-                s.add_space(4.0);
-                s.horizontal(|tabs| {
-                    for (label, tab) in [
-                        ("Modes", Tab::Modes),
-                        ("Settings", Tab::Settings),
-                        ("Library", Tab::Library),
-                        ("Export", Tab::Export),
-                    ] {
-                        if tabs.selectable_label(ui.tab == tab, label).clicked() {
-                            ui.tab = tab;
-                        }
-                    }
-                    tabs.with_layout(egui::Layout::right_to_left(egui::Align::Center), |r| {
-                        if r.button("«").on_hover_text("Hide sidebar").clicked() {
-                            ui.sidebar = false;
-                        }
-                    });
-                });
-                s.separator();
-                egui::ScrollArea::vertical().show(s, |s| match ui.tab {
-                    Tab::Modes => tab_modes(s, data, actions),
-                    Tab::Settings => tab_settings(s, ui, data, actions),
-                    Tab::Library => tab_library(s, data, actions),
-                    Tab::Export => tab_export(s, ui, data, actions),
-                });
-            });
-    } else {
-        // Collapsed — a small floating button to bring the sidebar back.
-        egui::Area::new(egui::Id::new("sidebar_expand"))
-            .anchor(egui::Align2::LEFT_TOP, egui::vec2(6.0, 34.0))
-            .show(ctx, |a| {
-                if a.button("»").on_hover_text("Show sidebar").clicked() {
-                    ui.sidebar = true;
-                }
-            });
-    }
-
-    // ---- About window -----------------------------------------------------
-    let mut about_open = ui.about_open;
-    egui::Window::new("About Cherry Visualizer")
-        .open(&mut about_open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |w| {
-            w.heading("Cherry Visualizer");
-            w.label(egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak().small());
-            w.label("A native, open-source music visualizer the song plays.");
-            w.add_space(6.0);
-            w.label("Open a track, pick a mode, and the audio plays the game.");
-            w.add_space(8.0);
-            w.label(egui::RichText::new("Shortcuts").strong());
-            w.label(egui::RichText::new("Space  play/pause   ·   Tab  next mode").weak());
-            w.label(egui::RichText::new("R  restart   ·   F  fullscreen").weak());
-            w.label(egui::RichText::new("←/→  seek 5s   ·   ↑/↓  volume").weak());
-            w.add_space(8.0);
-            w.label(egui::RichText::new("MIT licensed · built with macroquad + egui").weak());
-        });
-    ui.about_open = about_open;
-
-    // ---- loading overlay --------------------------------------------------
-    if data.loading {
-        egui::Window::new("loading")
-            .title_bar(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |w| {
-                w.horizontal(|h| {
-                    h.spinner();
-                    h.label("Loading…");
-                });
-            });
-    }
-
-    // ---- transient error toast --------------------------------------------
-    if let Some((msg, _)) = &ui.banner {
-        egui::Window::new("cherry_banner")
-            .title_bar(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 44.0])
-            .show(ctx, |w| {
-                w.label(egui::RichText::new(msg).strong().color(egui::Color32::from_rgb(240, 180, 120)));
-            });
-    }
-}
-
-fn tab_modes(ui: &mut egui::Ui, data: &UiData, actions: &mut Vec<Action>) {
-    ui.add_space(4.0);
-    // The groups fill themselves from the registry: a mode lands under its
-    // `Mode::category()`, empty groups vanish, and each group lays out as a
-    // tile grid that adapts to the sidebar width (1 column when narrow, more
-    // as the panel is dragged wider) instead of one long button list.
-    for (cat, title) in GROUPS {
-        let group: Vec<usize> = (0..data.modes.len()).filter(|&i| data.modes[i].2 == cat).collect();
-        if group.is_empty() {
-            continue;
-        }
-        ui.horizontal(|h| {
-            h.label(egui::RichText::new(title).strong());
-            h.label(egui::RichText::new(group.len().to_string()).weak().small());
-        });
-        ui.add_space(4.0);
-
-        const MIN_TILE_W: f32 = 104.0;
-        let spacing = ui.spacing().item_spacing.x;
-        let avail = ui.available_width();
-        let cols = (((avail + spacing) / (MIN_TILE_W + spacing)).floor() as usize).max(1);
-        let tile_w = (avail - spacing * (cols as f32 - 1.0)) / cols as f32;
-        for row in group.chunks(cols) {
-            ui.horizontal(|h| {
-                for &i in row {
-                    let (name, about, _) = data.modes[i];
-                    let resp = h
-                        .add_sized(
-                            [tile_w, 40.0],
-                            egui::Button::new(egui::RichText::new(name).strong().size(13.0))
-                                .wrap()
-                                .selected(i == data.sel && data.active),
-                        )
-                        .on_hover_text(about);
-                    if resp.clicked() {
-                        actions.push(Action::SelectMode(i));
-                    }
-                }
-            });
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-    }
-    // One-line description of the current mode (per-tile blurbs live on hover).
-    if data.active
-        && let Some((_, about, _)) = data.modes.get(data.sel) {
-            ui.label(egui::RichText::new(*about).weak().small());
-        }
-}
-
-fn tab_settings(ui: &mut egui::Ui, st: &mut UiState, data: &UiData, actions: &mut Vec<Action>) {
-    // ---- theme (global, applies to every mode + exports) ------------------
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Theme").strong());
-    egui::ComboBox::from_id_salt("theme_combo")
-        .selected_text(data.themes.get(data.theme).copied().unwrap_or("?"))
-        .show_ui(ui, |ui| {
-            for (i, name) in data.themes.iter().enumerate() {
-                if ui.selectable_label(i == data.theme, *name).clicked() {
-                    actions.push(Action::SetTheme(i));
-                }
-            }
-        });
-    // Custom palette pickers — only when the last theme (Custom) is selected.
-    if data.theme + 1 == data.themes.len() {
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new("Custom palette").weak().small());
-        let mut changed = false;
-        for (i, label) in ["Background", "Body", "Hero", "Highlight"].iter().enumerate() {
-            ui.horizontal(|h| {
-                if h.color_edit_button_srgb(&mut st.custom_anchors[i]).changed() {
-                    changed = true;
-                }
-                h.label(*label);
-            });
-        }
-        if changed {
-            actions.push(Action::SetCustom(st.custom_anchors));
-        }
-    }
-    ui.add_space(8.0);
-    ui.separator();
-    ui.add_space(4.0);
-
-    let mode_name = data.modes.get(data.sel).map(|m| m.0).unwrap_or("");
-    ui.label(egui::RichText::new(format!("{mode_name} settings")).strong());
-    ui.add_space(6.0);
-    if data.params.is_empty() {
-        ui.label(egui::RichText::new("This mode has no adjustable settings yet.").weak());
-    }
-    for p in &data.params {
-        let mut v = p.value;
-        let slider = match p.kind {
-            ParamKind::Int => egui::Slider::new(&mut v, p.min..=p.max).step_by(1.0).text(p.name),
-            _ => egui::Slider::new(&mut v, p.min..=p.max).text(p.name),
-        };
-        if ui.add(slider).changed() {
-            actions.push(Action::SetParam(p.name, v));
-        }
-    }
-    ui.add_space(10.0);
-    if ui.button("Restart mode").clicked() {
-        actions.push(Action::RestartMode);
-    }
-}
-
-fn tab_library(ui: &mut egui::Ui, data: &UiData, actions: &mut Vec<Action>) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Now playing").strong());
-    ui.label(&data.track_name);
-    ui.add_space(10.0);
-    if ui.button("Open audio file…").clicked() {
-        actions.push(Action::OpenFile);
-    }
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("mp3 · wav · flac · ogg · m4a — or drop a file on the window").weak().small());
-
-    if !data.recent.is_empty() {
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Recent").strong());
-        ui.add_space(4.0);
-        for p in &data.recent {
-            let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let resp = ui.add(
-                egui::Button::new(egui::RichText::new(name).size(13.0))
-                    .wrap()
-                    .min_size(egui::vec2(ui.available_width(), 0.0)),
-            );
-            if resp.on_hover_text(p.display().to_string()).clicked() {
-                actions.push(Action::OpenPath(p.clone()));
-            }
-        }
-    }
-}
-
-fn tab_export(ui: &mut egui::Ui, st: &mut UiState, data: &UiData, actions: &mut Vec<Action>) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new("Video export").strong());
-    ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new("Render the current mode to a 16:9 MP4 with the track muxed in.")
-            .weak()
-            .small(),
-    );
-    ui.add_space(8.0);
-    ui.label(format!("Mode:  {}", data.modes.get(data.sel).map(|m| m.0).unwrap_or("?")));
-    ui.add_space(10.0);
-
-    ui.add_enabled_ui(!data.exporting, |ui| {
-        ui.label("Resolution");
-        ui.horizontal(|h| {
-            for (label, val) in [("720p", 720u32), ("1080p", 1080), ("1440p", 1440)] {
-                if h.selectable_label(st.export_res == val, label).clicked() {
-                    st.export_res = val;
-                }
-            }
-        });
-        ui.add_space(6.0);
-        ui.label("Frame rate");
-        ui.horizontal(|h| {
-            for (label, val) in [("30 fps", 30u32), ("60 fps", 60)] {
-                if h.selectable_label(st.export_fps == val, label).clicked() {
-                    st.export_fps = val;
-                }
-            }
-        });
-        ui.add_space(12.0);
-        if ui
-            .add(egui::Button::new(egui::RichText::new("Export MP4…").strong()))
-            .clicked()
-        {
-            actions.push(Action::StartExport(settings_from(st.export_res, st.export_fps)));
-        }
-    });
-
-    if data.exporting {
-        ui.add_space(12.0);
-        ui.add(egui::ProgressBar::new(data.export_progress).show_percentage());
-        ui.add_space(4.0);
-        if ui.button("Cancel").clicked() {
-            actions.push(Action::CancelExport);
-        }
-    }
-
-    if !data.export_status.is_empty() {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(&data.export_status).weak().small());
-    }
-
-    ui.add_space(10.0);
-    ui.separator();
-    ui.label(
-        egui::RichText::new(
-            "Exporting renders as fast as it can and pauses playback. \
-             Requires ffmpeg on your PATH.",
-        )
-        .weak()
-        .small(),
-    );
 }

@@ -38,12 +38,16 @@ pub fn export_target() -> Option<RenderTarget> {
 
 /// Logical screen width — the export width during export, else the window's.
 pub fn screen_w() -> f32 {
-    RENDER_SIZE.with(|c| c.get()).map_or_else(screen_width, |s| s.0)
+    RENDER_SIZE
+        .with(|c| c.get())
+        .map_or_else(screen_width, |s| s.0)
 }
 
 /// Logical screen height — the export height during export, else the window's.
 pub fn screen_h() -> f32 {
-    RENDER_SIZE.with(|c| c.get()).map_or_else(screen_height, |s| s.1)
+    RENDER_SIZE
+        .with(|c| c.get())
+        .map_or_else(screen_height, |s| s.1)
 }
 
 /// Activate the 2D screen-space camera modes draw through. In normal play this
@@ -96,12 +100,49 @@ impl View {
 
     /// World point -> screen point.
     pub fn xy(&self, x: f32, y: f32) -> (f32, f32) {
-        (self.ox + x * self.scale, self.oy + (self.h - y) * self.scale)
+        (
+            self.ox + x * self.scale,
+            self.oy + (self.h - y) * self.scale,
+        )
     }
 
     /// World length -> screen length.
     pub fn s(&self, v: f32) -> f32 {
         v * self.scale
+    }
+
+    /// A small batch of vertex colors avoids striping on long gradients.
+    pub fn ramp(&self, x: f32, y: f32, w: f32, h: f32, top: Color, bottom: Color) {
+        let (sx, sy) = self.xy(x, y);
+        let (ex, ey) = self.xy(x + w, y - h);
+        draw_mesh(&Mesh {
+            vertices: vec![
+                Vertex::new(sx, sy, 0., 0., 0., top),
+                Vertex::new(ex, sy, 0., 1., 0., top),
+                Vertex::new(ex, ey, 0., 1., 1., bottom),
+                Vertex::new(sx, ey, 0., 0., 1., bottom),
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: None,
+        });
+    }
+
+    pub fn label(&self, x: f32, y: f32, text: &str, size: f32, color: Color) {
+        let (sx, sy) = self.xy(x, y);
+        let fs = self.s(size).max(9.).round() as u16;
+        let dim = measure_text(text, None, fs, 1.);
+        draw_text(
+            text,
+            sx - dim.width * 0.5,
+            sy + dim.height * 0.5,
+            fs as f32,
+            color,
+        );
+    }
+
+    pub fn dial(&self, x: f32, y: f32, r: f32, thick: f32, color: Color) {
+        let (sx, sy) = self.xy(x, y);
+        draw_poly_lines(sx, sy, 128, self.s(r), 0., self.s(thick).max(1.), color);
     }
 
     /// Filled rect; (x, y_top) is the top-left corner in world space.

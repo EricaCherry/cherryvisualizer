@@ -32,8 +32,13 @@ impl Default for Config {
             sidebar: true,
             export_res: 1080,
             export_fps: 60,
-            // the Dusk Encom seeds, same as the color pickers' initial state
-            custom: [[0x0b, 0x10, 0x14], [0x3f, 0x9a, 0xa0], [0xe0, 0x8a, 0x3c], [0xec, 0xe3, 0xcf]],
+            // the Cherry Ice seeds, same as the color pickers' initial state
+            custom: [
+                [0x07, 0x08, 0x18],
+                [0x49, 0xdc, 0xff],
+                [0xff, 0x44, 0x6d],
+                [0xff, 0xf4, 0xe8],
+            ],
             recent: Vec::new(),
         }
     }
@@ -43,7 +48,8 @@ impl Default for Config {
 /// `C:\Music\A.mp3` (drag-drop) and `c:\music\a.mp3` (dialog) are one file.
 fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
     } else {
         a == b
     }
@@ -82,9 +88,14 @@ impl Config {
     }
 
     fn from_text(text: &str) -> Self {
-        let mut c = Config { recent: Vec::new(), ..Config::default() };
+        let mut c = Config {
+            recent: Vec::new(),
+            ..Config::default()
+        };
         for line in text.lines() {
-            let Some((key, val)) = line.split_once('=') else { continue };
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
             match key.trim() {
                 "theme" => c.theme = val.trim().parse().unwrap_or(c.theme),
                 "volume" => {
@@ -125,9 +136,7 @@ impl Config {
                         c.custom = a;
                     }
                 }
-                "recent" if c.recent.len() < MAX_RECENT => {
-                    c.recent.push(PathBuf::from(val.trim()))
-                }
+                "recent" if c.recent.len() < MAX_RECENT => c.recent.push(PathBuf::from(val.trim())),
                 _ => {}
             }
         }

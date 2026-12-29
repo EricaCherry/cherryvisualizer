@@ -10,9 +10,9 @@ use macroquad::prelude::*;
 use crate::modes::{FrameCtx, Mode, Param};
 use crate::style::{self, amber, grade, ink, mix, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
-const SEGS: usize = 256;
+const SEGS: usize = 512;
 
 pub struct WaveRing {
     rot: f32,
@@ -24,7 +24,13 @@ pub struct WaveRing {
 
 impl WaveRing {
     pub fn new() -> Self {
-        WaveRing { rot: 0.0, flash: 0.0, radius: 2.1, amp: 1.3, spin: 1.0 }
+        WaveRing {
+            rot: 0.0,
+            flash: 0.0,
+            radius: 2.1,
+            amp: 1.3,
+            spin: 1.0,
+        }
     }
 }
 
@@ -64,9 +70,10 @@ impl Mode for WaveRing {
         self.rot += ctx.dt * (0.05 + ctx.feat.mid * 0.5) * self.spin;
         self.flash = (self.flash - ctx.dt * 3.5).max(0.0);
         if let Some(s) = ctx.feat.beat
-            && s > 1.7 {
-                self.flash = (s * 0.28).min(0.7);
-            }
+            && s > 1.7
+        {
+            self.flash = (s * 0.28).min(0.7);
+        }
     }
 
     fn draw(&self, ctx: &FrameCtx) {
@@ -80,13 +87,32 @@ impl Mode for WaveRing {
 
         // Bass bloom inside the ring.
         for &(rr, al) in &[(0.9f32, 0.10f32), (0.65, 0.16), (0.4, 0.24)] {
-            v.circle(cx, cy, r0 * rr, with_alpha(mix(ink(), amber(), 0.55), al * feat.bass));
+            v.circle(
+                cx,
+                cy,
+                r0 * rr,
+                with_alpha(mix(ink(), amber(), 0.55), al * feat.bass),
+            );
         }
 
         // The ring: the wave MIRRORED around the circle (first half of the buffer
         // maps to 0..pi and reflects for pi..2pi), so the two ends of the sweep
         // meet on the same sample and there is no seam notch at angle zero.
-        let half = wave.len() / 2;
+        let half = wave.len();
+        for k in 0..128 {
+            let th = k as f32 * std::f32::consts::TAU / 128. + self.rot;
+            let (sy, sx) = th.sin_cos();
+            let m = wave[(k * half / 128).min(half - 1)];
+            let r = (r0 + m * self.amp * 0.54).max(0.24);
+            v.line(
+                cx + sx * r0,
+                cy + sy * r0,
+                cx + sx * r,
+                cy + sy * r,
+                v.s(0.018),
+                with_alpha(grade(0.52 + m.abs() * 0.32), 0.56),
+            );
+        }
         let sample = |k: usize| -> f32 {
             let f = k as f32 / SEGS as f32; // 0..1 around the ring
             let m = if f < 0.5 { f * 2.0 } else { (1.0 - f) * 2.0 };
@@ -106,7 +132,19 @@ impl Mode for WaveRing {
             let (x, y) = (cx + ang.cos() * r, cy + ang.sin() * r);
             if let Some((px, py, pa)) = prev {
                 let e = (a.max(pa) * 1.3 + feat.rms * 0.25).min(1.0);
-                v.line(px, py, x, y, v.s(0.035 + a * 0.05), grade(0.22 + e * 0.75));
+                let c = grade(0.43 + e * 0.54);
+                for k in 1..=3 {
+                    let scale = 1. - k as f32 * 0.062;
+                    v.line(
+                        cx + (px - cx) * scale,
+                        cy + (py - cy) * scale,
+                        cx + (x - cx) * scale,
+                        cy + (y - cy) * scale,
+                        v.s(0.018),
+                        with_alpha(c, 0.58 / k as f32),
+                    );
+                }
+                v.line(px, py, x, y, v.s(0.032 + a * 0.033), c);
             }
             prev = Some((x, y, a));
         }

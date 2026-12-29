@@ -9,7 +9,7 @@ use macroquad::prelude::*;
 use crate::material3d;
 use crate::modes::heightfield::HeightField;
 use crate::modes::{Category, FrameCtx, Mode, Param};
-use crate::style::{self, amber, hash01, mix, spec, teal_deep};
+use crate::style::{self, amber, mix, spec, teal_deep};
 use crate::track::Track;
 use crate::view;
 
@@ -20,7 +20,7 @@ const TERRAIN_W: f32 = 44.0;
 // looks past the mesh's leading edge into the void below the frame.
 const NEAR: f32 = 9.5;
 const DEPTH: f32 = 74.0;
-const SKY_HORIZON: Color = Color::new(0.12, 0.11, 0.14, 1.0);
+const SKY_HORIZON: Color = Color::new(0.36, 0.15, 0.26, 1.0);
 
 pub struct Terrain {
     hf: HeightField,
@@ -30,7 +30,11 @@ pub struct Terrain {
 
 impl Terrain {
     pub fn new() -> Self {
-        Terrain { hf: HeightField::new(), height: 4.0, speed: 22.0 }
+        Terrain {
+            hf: HeightField::new(),
+            height: 4.0,
+            speed: 22.0,
+        }
     }
 }
 
@@ -72,40 +76,13 @@ impl Mode for Terrain {
 
     fn draw(&self, ctx: &FrameCtx) {
         let feat = ctx.feat;
-        let t = ctx.time;
-        let sky_top = style::ink();
-
-        // ---- 2D backdrop (dusk sky, stars, a low sun glow) ------------------
         view::apply_screen_camera();
-        clear_background(sky_top);
-        let (sw, sh) = (view::screen_w(), view::screen_h());
-        let horizon_y = sh * 0.42;
-        let strips = 12;
-        for i in 0..strips {
-            let f = i as f32 / strips as f32;
-            let c = Color::new(
-                sky_top.r + (SKY_HORIZON.r - sky_top.r) * f,
-                sky_top.g + (SKY_HORIZON.g - sky_top.g) * f,
-                sky_top.b + (SKY_HORIZON.b - sky_top.b) * f,
-                1.0,
-            );
-            draw_rectangle(0.0, horizon_y * f, sw, horizon_y / strips as f32 + 1.0, c);
-        }
-        let star_px = (sh / 760.0 * 2.0).max(1.5);
-        for i in 0..44 {
-            let x = hash01(i * 3 + 1) * sw;
-            let y = hash01(i * 3 + 2) * horizon_y * 0.8;
-            let tw = 0.5 + 0.5 * ((t * (1.0 + hash01(i) * 2.0) + i as f32).sin());
-            let a = (0.06 + 0.25 * feat.treble) * tw;
-            draw_rectangle(x, y, star_px, star_px, Color::new(spec().r, spec().g, spec().b, a));
-        }
-        draw_rectangle(0.0, horizon_y, sw, sh - horizon_y, SKY_HORIZON);
-
-        // ---- 3D pass --------------------------------------------------------
-        // The camera floats a little above the tallest possible ridge, off the
-        // centre line (the mirrored spectrum is symmetric; a 3/4 view keeps it
-        // from reading synthetic), looking down the valley so peaks silhouette
-        // against the sky instead of towering past the eye line into a trench.
+        clear_background(style::ink());
+        crate::atmosphere::draw(
+            crate::atmosphere::Scene::Mountains,
+            ctx,
+            vec4(0., 0., 0., 0.),
+        );
         let cam_pos = vec3(3.5, 7.4 + feat.bass * 0.5, 9.0);
         set_camera(&Camera3D {
             position: cam_pos,
@@ -128,8 +105,14 @@ impl Mode for Terrain {
                 // A warm low key light raking across the ridges from the left,
                 // lifted enough that the slopes model instead of going murky.
                 light_dir: vec3(-0.55, -0.75, -0.3),
-                light_color: { let a = mix(amber(), spec(), 0.45); vec3(a.r, a.g, a.b) * 1.25 },
-                ambient: { let s = teal_deep(); vec3(s.r, s.g, s.b) * 1.35 },
+                light_color: {
+                    let a = mix(amber(), spec(), 0.45);
+                    vec3(a.r, a.g, a.b) * 1.25
+                },
+                ambient: {
+                    let s = teal_deep();
+                    vec3(s.r, s.g, s.b) * 1.35
+                },
                 horizon: SKY_HORIZON,
                 metal: 0.3,
                 rough: 1.0,
@@ -137,7 +120,11 @@ impl Mode for Terrain {
                 pulse: feat.bass * 0.5 + feat.beat.unwrap_or(0.0) * 0.4,
             },
         );
-        draw_mesh(&Mesh { vertices: verts, indices: idx, texture: None });
+        draw_mesh(&Mesh {
+            vertices: verts,
+            indices: idx,
+            texture: None,
+        });
         material3d::unbind();
 
         view::apply_screen_camera();

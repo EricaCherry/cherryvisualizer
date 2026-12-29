@@ -1,10 +1,9 @@
-//! Beat Surfer — an audio-driven Subway Surfers. Nobody is holding the phone:
-//! the offline beat grid choreographs the whole run.
+//! Beat Surfer. The offline beat grid choreographs the whole subway run.
 //!
 //! Three parallel subway tracks run down a trench between station platforms.
 //! At load, every beat becomes one MOVE that lands frame-exact on its beat:
 //! heavy bass hits park a TRAIN in the runner's lane (the swerve completes
-//! exactly on the beat), treble hits raise a striped HURDLE (jump apex on the
+//! exactly on the beat), bright hits raise a HURDLE (jump apex on the
 //! beat), and the remaining mids hang an overhead GANTRY (deepest point of the
 //! slide on the beat). A min-gap sweep in distance keeps every move window
 //! disjoint, and a lane-occupancy ledger guarantees the runner never swerves
@@ -17,9 +16,10 @@
 
 use macroquad::prelude::*;
 
-use crate::material3d;
+use crate::material3d::arcade::{Scene, World, sky};
+use crate::modes::course::{self, Kind};
 use crate::modes::{Category, FrameCtx, Mode, Param};
-use crate::style::{self, amber, amber_glow, hash01, ink, mix, slate, spec, teal, teal_deep, with_alpha};
+use crate::style::{amber, amber_glow, hash01, ink, mix, slate, spec, teal, teal_deep};
 use crate::track::Track;
 use crate::view;
 
@@ -33,10 +33,10 @@ const SWERVE_M: f32 = 5.0; // the dodge finishes this far after it starts — ON
 const JUMP_M: f32 = 8.0; // jump window; apex at the centre (the beat)
 const SLIDE_M: f32 = 9.0; // slide window; deepest at the centre (the beat)
 const JUMP_APEX: f32 = 1.5;
+const MAX_TRAIN_LEN: f32 = 30.;
 const TRAIN_W: f32 = 1.9;
 const TRAIN_H: f32 = 2.25;
 const GANTRY_Y: f32 = 1.45; // beam clearance: too low to run under, fine to slide
-const HORIZON: Color = Color::new(0.115, 0.105, 0.115, 1.0);
 
 /// The runner's cherry-red jacket — the mascot, tinted toward the theme's warm.
 const CHERRY: Color = Color::new(0.78, 0.16, 0.22, 1.0);
@@ -65,8 +65,8 @@ pub struct Surfer {
     total_d: f32,
     // ---- the choreography (built once per track) ----
     swerves: Vec<Swerve>,
-    jumps: Vec<(f32, f32)>,  // (d, strength) — hurdle in the runner's lane
-    slides: Vec<(f32, f32)>, // (d, strength) — gantry across the trench
+    jumps: Vec<(f32, f32)>,   // (d, strength) — hurdle in the runner's lane
+    slides: Vec<(f32, f32)>,  // (d, strength) — gantry across the trench
     barriers: Vec<(i8, f32)>, // every drawn hurdle (runner's + dressing)
     trains: Vec<Train>,
     coins: Vec<CoinSpot>,
@@ -79,7 +79,7 @@ pub struct Surfer {
     lean_s: f32,
     px_s: f32,
     py_s: f32,
-    slide_s: f32,
+    last_t: f32,
     run_phase: f32,
     // ---- live knobs ----
     p_traffic: f32,
@@ -108,9 +108,14 @@ fn lane_x(l: i8) -> f32 {
     (l as f32 - 1.0) * LANE_W
 }
 
-/// Does `[a,b]` overlap any span in `occ` on `lane` (with margin built in)?
-fn occupied(occ: &[(i8, f32, f32)], lane: i8, a: f32, b: f32) -> bool {
-    occ.iter().any(|&(l, s, e)| l == lane && a < e && s < b)
+/// Probe a sorted slice starting with the earliest possible overlapping
+/// nose, so rebuilding traffic doesn't rescan the whole song for each train.
+fn occupied(trains: &[Train], lane: i8, a: f32, b: f32) -> bool {
+    let start = trains.partition_point(|tr| tr.d0 < a - MAX_TRAIN_LEN);
+    trains[start..]
+        .iter()
+        .take_while(|tr| tr.d0 < b)
+        .any(|tr| tr.lane == lane && tr.d0 + tr.len > a)
 }
 
 impl Surfer {
@@ -133,7 +138,7 @@ impl Surfer {
             lean_s: 0.0,
             px_s: 0.0,
             py_s: 0.0,
-            slide_s: 0.0,
+            last_t: 0.0,
             run_phase: 0.0,
             p_traffic: 1.0,
             p_coins: 1.0,
@@ -142,13 +147,7 @@ impl Surfer {
     }
 
     fn dist_at(&self, t: f32) -> f32 {
-        if self.dist.len() < 2 {
-            return BASE_SPEED * t;
-        }
-        let f = (t / self.hop_dt).max(0.0);
-        let i = (f as usize).min(self.dist.len() - 2);
-        let frac = (f - i as f32).min(1.0);
-        self.dist[i] * (1.0 - frac) + self.dist[i + 1] * frac
+        course::at(&self.dist, self.hop_dt, t)
     }
 
     /// The runner's x at distance `d`: the current lane, easing across during a
@@ -186,7 +185,9 @@ impl Surfer {
 
     /// Slide depth 0..1 at distance `d` (1 = fully crouched, at the beat).
     fn slide_k_at(&self, d: f32) -> f32 {
-        let i = self.slides.partition_point(|&(sd, _)| sd < d - SLIDE_M * 0.5);
+        let i = self
+            .slides
+            .partition_point(|&(sd, _)| sd < d - SLIDE_M * 0.5);
         if let Some(&(sd, _)) = self.slides.get(i)
             && (d - sd).abs() <= SLIDE_M * 0.5
         {
@@ -203,41 +204,55 @@ impl Surfer {
         self.trains.retain(|t| t.hero);
         // Keep only the runner's own hurdles (one per jump, in its lane at that
         // distance); the dressing is regenerated below.
-        self.barriers = self.jumps.iter().map(|&(jd, _)| (self.lane_at(jd), jd)).collect();
+        self.barriers = self
+            .jumps
+            .iter()
+            .map(|&(jd, _)| (self.lane_at(jd), jd))
+            .collect();
         if self.p_traffic < 0.05 {
             return;
         }
-        let mut occ: Vec<(i8, f32, f32)> =
-            self.trains.iter().map(|t| (t.lane, t.d0 - 4.0, t.d0 + t.len + 4.0)).collect();
+        let heroes = self.trains.len();
 
         // Parked trains fill the other lanes — the subway-yard texture.
         let mut d = 26.0f32;
         let mut k = 0i32;
-        while d < self.total_d - 30.0 {
+        while d < self.total_d - MAX_TRAIN_LEN {
             k += 1;
-            let lane = (hash01(k * 7) * 3.0) as i8;
+            let lane = ((hash01(k * 7) * 3.0) as i8).min(2);
             let len = 13.0 + hash01(k * 11) * 17.0;
             let step = (16.0 + hash01(k * 13) * 26.0) / self.p_traffic.max(0.2);
-            // The runner must never share a lane with a parked train: sample the
-            // path over the whole span (plus margin) before committing.
-            let clear = !occupied(&occ, lane, d - 4.0, d + len + 4.0)
-                && (0..=((len + 8.0) as i32)).all(|m| self.lane_at(d - 4.0 + m as f32) != lane);
+            // Hero and scenery noses are individually sorted until merged.
+            // Reserve the entire incoming swerve, including its lateral blend.
+            let first = self.swerves.partition_point(|s| s.d < d - 4.);
+            let clear = !occupied(&self.trains[..heroes], lane, d - 8., d + len + 8.)
+                && !occupied(&self.trains[heroes..], lane, d - 8., d + len + 8.)
+                && self.lane_at(d - 4.) != lane
+                && !self.swerves[first..]
+                    .iter()
+                    .take_while(|s| s.d < d + len + SWERVE_M)
+                    .any(|s| s.to == lane);
             if clear {
-                self.trains.push(Train { lane, d0: d, len, beat_t: 0.0, hero: false, seed: k });
-                occ.push((lane, d - 4.0, d + len + 4.0));
+                self.trains.push(Train {
+                    lane,
+                    d0: d,
+                    len,
+                    beat_t: 0.0,
+                    hero: false,
+                    seed: k,
+                });
             }
             d += step;
         }
         self.trains.sort_by(|a, b| a.d0.total_cmp(&b.d0));
 
         // Dressing hurdles beside the real ones (never in an occupied lane).
-        let jumps = self.jumps.clone();
-        for (ji, &(jd, _)) in jumps.iter().enumerate() {
+        for (ji, &(jd, _)) in self.jumps.iter().enumerate() {
             let run_lane = self.lane_at(jd);
             for l in 0..3i8 {
                 if l != run_lane
                     && hash01(ji as i32 * 31 + l as i32) < 0.45
-                    && !occupied(&occ, l, jd - 3.0, jd + 3.0)
+                    && !occupied(&self.trains, l, jd - 7.0, jd + 7.0)
                 {
                     self.barriers.push((l, jd));
                 }
@@ -247,124 +262,368 @@ impl Surfer {
     }
 }
 
-/// Distance fog: exponential-squared lerp toward the horizon color.
-fn fog(c: Color, dist: f32) -> Color {
-    let x = dist.max(0.0) * 0.028;
-    let f = (1.0 - (-x * x).exp()).clamp(0.0, 1.0);
-    mix(c, HORIZON, f)
-}
-
-/// A bold 3D segment (a thin oriented box) — the runner and the street props.
-fn seg3d(a: Vec3, b: Vec3, thick: f32, c: Color) {
-    let ex = b - a;
-    let len = ex.length();
-    if len < 1e-4 {
-        return;
+/// Articulated courier, in metres. Travel is toward -Z. Blend move poses
+/// continuously with the stride, rotating the chest about the hips.
+fn runner(m: &mut Scene, origin: Vec3, lean: f32, phase: f32, jump: f32, slide: f32, energy: f32) {
+    let j = &mut m.enamel;
+    let coat = mix(CHERRY, amber(), 0.66);
+    let suit = mix(slate(), teal_deep(), 0.46);
+    let boot = mix(spec(), teal(), 0.12);
+    let hip = origin + Vec3::Y * (0.82 - 0.53 * slide);
+    let pose =
+        Quat::from_rotation_z(-lean) * Quat::from_rotation_x(-0.17 - 0.48 * slide - 0.12 * jump);
+    let tf = |x, y, z| hip + pose * vec3(x, y, z);
+    let basis = [pose * Vec3::X, pose * Vec3::Z, pose * Vec3::Y];
+    j.loft(
+        hip,
+        basis,
+        &[
+            (-0.10, 0., 0.),
+            (-0.04, 0.17, 0.12),
+            (0.04, 0.15, 0.12),
+            (0.40, 0.215, 0.155),
+            (0.49, 0.165, 0.11),
+            (0.51, 0., 0.),
+        ],
+        16,
+        coat,
+    );
+    j.loft(
+        hip,
+        basis,
+        &[(-0.035, 0.18, 0.13), (0.02, 0.18, 0.13)],
+        16,
+        suit,
+    );
+    j.oval(
+        tf(0., 0.49, 0.035),
+        vec3(0.225, 0.092, 0.178),
+        mix(coat, ink(), 0.33),
+    );
+    // Pearl helmet with a smoked wraparound band and cherry centre stripe.
+    let head = tf(0., 0.695, -0.025);
+    j.oval(head, vec3(0.188, 0.207, 0.185), boot);
+    m.alloy.loft(
+        head,
+        basis,
+        &[
+            (-0.074, 0.185, 0.185),
+            (0.012, 0.199, 0.197),
+            (0.052, 0.187, 0.185),
+        ],
+        20,
+        suit,
+    );
+    j.beam(
+        head + pose * vec3(-0.064, -0.013, 0.19),
+        head + pose * vec3(0.064, -0.013, 0.19),
+        0.022,
+        amber(),
+        2.3,
+    );
+    j.oval(tf(0., 0.28, 0.128), vec3(0.139, 0.19, 0.07), suit);
+    for side in [-1.0, 1.0] {
+        j.beam(
+            tf(0., 0.212, 0.192),
+            tf(side * 0.088, 0.29, 0.19),
+            0.032,
+            teal(),
+            1.4 + energy,
+        );
+        j.oval(
+            head + pose * vec3(side * 0.185, -0.015, 0.),
+            vec3(0.036, 0.091, 0.084),
+            coat,
+        );
+        let stride = phase.sin() * side;
+        let run = (1. - jump) * (1. - slide);
+        let knee = hip
+            + vec3(
+                side * (0.116 + jump * 0.065),
+                -0.34 + 0.19 * jump + 0.31 * slide,
+                -0.086 - 0.21 * stride * run - 0.24 * jump - 0.28 * slide,
+            );
+        let foot = origin
+            + vec3(
+                side * 0.13,
+                0.096 + (stride.min(0.).powi(2) * 0.29) * run + jump * (0.55 - 0.13 * side),
+                0.028 - stride * 0.36 * run + jump * (0.15 - 0.13 * side) - 0.66 * slide,
+            );
+        j.limb(hip + Vec3::X * side * 0.089, knee, 0.106, 0.082, suit);
+        j.limb(knee, foot, 0.083, 0.054, suit);
+        j.oval(foot - Vec3::Z * 0.038, vec3(0.084, 0.083, 0.14), boot);
+        j.beam(
+            foot + vec3(-0.055, -0.02, 0.085),
+            foot + vec3(0.055, -0.02, 0.085),
+            0.027,
+            amber_glow(),
+            1.6,
+        );
+        let shoulder = tf(side * 0.19, 0.416, 0.);
+        let elbow = tf(
+            side * (0.257 + 0.19 * jump),
+            0.183 + 0.16 * jump,
+            0.09 + stride * run * 0.196 + slide * 0.16,
+        );
+        let hand = elbow
+            + pose
+                * vec3(
+                    side * (0.04 + 0.174 * jump),
+                    0.026 + 0.12 * jump - 0.22 * slide,
+                    -0.192 + stride * run * 0.13 + slide * 0.31,
+                );
+        j.limb(shoulder, elbow, 0.092, 0.065, coat);
+        j.limb(elbow, hand, 0.071, 0.048, coat);
+        j.oval(hand, vec3(0.059, 0.067, 0.073), suit);
+        j.oval(elbow.lerp(hand, 0.72), Vec3::splat(0.066), boot);
     }
-    let dir = ex / len;
-    let up = if dir.y.abs() > 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) };
-    let ey = dir.cross(up).normalize() * thick;
-    let ez = dir.cross(ey).normalize() * thick;
-    let origin = a - ey * 0.5 - ez * 0.5;
-    draw_affine_parallelepiped(origin, ex, ey, ez, None, fog(c, -(a.z + b.z) * 0.5));
-}
-
-/// The runner: a small bold-segment figure in a cherry-red jacket. The pose is
-/// a pure function of the run cycle + the active move: legs stride, arms pump,
-/// knees tuck over a jump, the body drops into a compact crouch for a slide
-/// (never a full fold — a pitched body reads as a smear from the chase cam),
-/// and the whole figure banks into a swerve.
-#[allow(clippy::too_many_arguments)] // one pose = one call
-fn draw_runner(px: f32, py: f32, lean: f32, run: f32, jump_k: f32, slide_k: f32, treble: f32, beat: f32) {
-    let crouch = 1.0 - slide_k * 0.48; // body height factor while sliding
-    let tuck = jump_k; // knees-up amount while airborne
-    let fwd_tilt = 0.14 + slide_k * 0.32 + jump_k * 0.10;
-
-    // Local frame: x right, y up, z toward camera; lean rolls it about z.
-    let (ls, lc) = lean.sin_cos();
-    let tf = |v: Vec3| -> Vec3 {
-        // forward tilt about x, then lean about z, then place
-        let (ts, tc) = fwd_tilt.sin_cos();
-        let p = vec3(v.x, v.y * tc - v.z * ts, v.y * ts + v.z * tc);
-        vec3(px + p.x * lc - p.y * ls, py + p.x * ls + p.y * lc, p.z)
+    // A tapered fabric pennant follows the turn with a wave down its length.
+    let edge = |u: f32| {
+        let p = tf(
+            -0.12 - 0.31 * u - lean * u,
+            0.48 + 0.08 * u * (phase - 5.4 * u).sin() - 0.11 * u,
+            0.095 + 0.57 * u,
+        );
+        let r = Vec3::Y * (0.058 - 0.03 * u);
+        [p - r, p + r]
     };
-    let jacket = mix(CHERRY, amber(), 0.30 + 0.25 * beat.min(1.0));
-    let skin = mix(spec(), amber(), 0.25);
-    let dark = mix(CHERRY, ink(), 0.45);
-
-    let hip_y = 0.78 * crouch;
-    let sh_y = hip_y + 0.46 * crouch; // shoulders
-    let head_y = sh_y + 0.15;
-
-    let leg = |side: f32, phase: f32| {
-        let swing = if jump_k > 0.05 {
-            0.45 + tuck * 0.5 // both knees tucked in the air
-        } else if slide_k > 0.3 {
-            0.55 + side * 0.06 // legs shot out front on the slide
-        } else {
-            phase.sin() * 0.5
-        };
-        let hip = vec3(side * 0.11, hip_y, 0.0);
-        let knee = hip + vec3(0.0, -0.30 + tuck * 0.12 + slide_k * 0.16, swing * 0.24);
-        let foot = knee + vec3(0.0, -0.36 + tuck * 0.20 + slide_k * 0.26, -swing * 0.16 + slide_k * 0.34);
-        seg3d(tf(hip), tf(knee), 0.10, dark);
-        seg3d(tf(knee), tf(foot), 0.09, dark);
-        // a small forward foot so the stride reads
-        seg3d(tf(foot), tf(foot + vec3(0.0, 0.02, 0.13)), 0.08, dark);
-    };
-    let arm = |side: f32, phase: f32| {
-        let swing = if jump_k > 0.05 { -0.6 } else if slide_k > 0.3 { 0.5 } else { -phase.sin() * 0.45 };
-        let sh = vec3(side * 0.20, sh_y, 0.0);
-        let el = sh + vec3(side * 0.05, -0.17, swing * 0.15);
-        let hand = el + vec3(0.0, -0.04 + jump_k * 0.20, swing * 0.16 + 0.09);
-        seg3d(tf(sh), tf(el), 0.08, jacket);
-        seg3d(tf(el), tf(hand), 0.07, jacket);
-    };
-
-    // torso + head (a stubby capsule reads as a hood)
-    seg3d(tf(vec3(0.0, hip_y - 0.04, 0.0)), tf(vec3(0.0, sh_y, 0.0)), 0.20, jacket);
-    seg3d(tf(vec3(0.0, sh_y + 0.06, 0.0)), tf(vec3(0.0, head_y + 0.10, 0.03)), 0.17, skin);
-    let ph = run;
-    leg(-1.0, ph);
-    leg(1.0, ph + std::f32::consts::PI);
-    arm(-1.0, ph + std::f32::consts::PI);
-    arm(1.0, ph);
-    // A treble-bright trail tip off the back of the jacket (the surfer's scarf).
-    let sc = with_alpha(mix(jacket, spec(), 0.4), 0.5 + treble * 0.4);
-    seg3d(tf(vec3(0.0, sh_y, -0.05)), tf(vec3(0.0, sh_y + 0.05, -0.34 - run.sin() * 0.05)), 0.05, sc);
-}
-
-/// A striped low barrier the runner hops (subway maintenance hurdle).
-fn draw_hurdle(x: f32, z: f32, near: f32) {
-    let w = 0.95;
-    let bar = 0.58;
-    let post = mix(slate(), ink(), 0.3);
-    seg3d(vec3(x - w, 0.0, z), vec3(x - w, bar, z), 0.09, post);
-    seg3d(vec3(x + w, 0.0, z), vec3(x + w, bar, z), 0.09, post);
-    // hazard-striped top bar: alternating warm/dark chunks
-    let n = 6;
-    for k in 0..n {
-        let x0 = x - w + (k as f32 / n as f32) * 2.0 * w;
-        let x1 = x - w + ((k + 1) as f32 / n as f32) * 2.0 * w;
-        let c = if k % 2 == 0 { mix(amber(), spec(), 0.15 + near * 0.5) } else { mix(slate(), ink(), 0.2) };
-        seg3d(vec3(x0, bar, z), vec3(x1, bar, z), 0.13, c);
+    for i in 0..12 {
+        let [a, b] = edge(i as f32 / 12.);
+        let [c, d] = edge((i + 1) as f32 / 12.);
+        j.face(
+            [a, b, d, c],
+            Vec3::Z,
+            if i == 9 { spec() } else { coat },
+            Rect::default(),
+            0.87,
+        );
     }
 }
 
-/// An overhead signal gantry spanning the trench; the runner slides under it.
-fn draw_gantry(z: f32, near: f32, mid: f32) {
-    let post = mix(slate(), teal_deep(), 0.4);
-    for side in [-1.0f32, 1.0] {
-        let x = side * (TRENCH_HALF - 0.35);
-        seg3d(vec3(x, 0.0, z), vec3(x, GANTRY_Y + 0.55, z), 0.12, post);
+fn station(scene: &mut Scene, d: f32, ctx: &FrameCtx) {
+    let p = &mut scene.panels;
+    let power = ctx.feat.mid;
+    let concrete = mix(teal_deep(), slate(), 0.54);
+    let near = 5.0;
+    for side in [-1., 1.] {
+        let x = side * TRENCH_HALF;
+        p.block(
+            vec3(x + 2.0 * side, 0.42, (near - FAR) * 0.5),
+            vec3(4., 0.84, FAR + near),
+            concrete,
+        );
+        p.beam(
+            vec3(x, 0.72, near),
+            vec3(x, 0.72, -FAR),
+            0.062,
+            if side < 0. { teal() } else { amber_glow() },
+            1.0 + power,
+        );
+        // Repeated platform light stanchions and their return ribs.
+        for i in -1..8 {
+            let z = d.rem_euclid(12.) - 12. * i as f32;
+            if z > near || z < -FAR {
+                continue;
+            }
+            let a = vec3(x + side * 1.25, 0.8, z);
+            let b = vec3(a.x, 3.15, z);
+            let c = vec3(x, 3.42, z);
+            p.beam(a, b, 0.17, concrete, 0.);
+            p.beam(b, c, 0.17, concrete, 0.);
+            p.beam(
+                b - Vec3::Y * 0.1,
+                c - Vec3::Y * 0.1,
+                0.082,
+                mix(teal(), spec(), 0.54),
+                1.4 + power,
+            );
+            p.block(a + Vec3::Y * 0.26, vec3(0.36, 0.52, 0.35), teal_deep());
+        }
+        p.block(
+            vec3(side * 12., 0.02, (near - FAR) * 0.5),
+            vec3(9., 0.11, FAR + near),
+            ink(),
+        );
+        // Glazed facades track independent frequency bins.
+        for i in 0..10 {
+            let k = (d / 10.).floor() as i32 + i;
+            let z = d - 10. * k as f32;
+            let seed = k * 41 + if side < 0. { 12 } else { 37 };
+            let x = side * (12. + hash01(seed) * 4.);
+            let h = 5. + hash01(seed * 3) * 13.;
+            let w = 4. + hash01(seed * 5) * 3.;
+            let bands = &ctx.feat.bands;
+            let level = bands[seed.unsigned_abs() as usize % bands.len()];
+            let left = x - w * 0.5;
+            let right = x + w * 0.5;
+            let front = z + 4.9;
+            let near_x = x - side * w * 0.5;
+            let color = mix(slate(), teal_deep(), 0.25 + hash01(seed * 3) * 0.48);
+            let uv = Rect::new(
+                (k % 71) as f32 * 17.,
+                0.,
+                (w * 1.8).ceil(),
+                (h * 1.5).ceil(),
+            );
+            p.face(
+                [
+                    vec3(left, 0., front),
+                    vec3(right, 0., front),
+                    vec3(right, h, front),
+                    vec3(left, h, front),
+                ],
+                Vec3::Z,
+                color,
+                uv,
+                -4. - level,
+            );
+            p.face(
+                [
+                    vec3(near_x, 0., z - 4.9),
+                    vec3(near_x, 0., front),
+                    vec3(near_x, h, front),
+                    vec3(near_x, h, z - 4.9),
+                ],
+                -Vec3::X * side,
+                color,
+                Rect { w: 16., ..uv },
+                -4. - level,
+            );
+            p.block(vec3(x, h, z), vec3(w + 0.07, 0.22, 9.9), color);
+            if hash01(seed * 73) > 0.46 {
+                p.beam(
+                    vec3(near_x, h - 0.3, front),
+                    vec3(near_x, h - 0.30, z - 4.9),
+                    0.068,
+                    teal(),
+                    0.48 + level * 0.36,
+                );
+                p.beam(
+                    vec3(left, h - 0.3, front),
+                    vec3(right, h - 0.3, front),
+                    0.068,
+                    teal(),
+                    0.48 + level * 0.36,
+                );
+            }
+            p.beam(vec3(x, h, z), vec3(x, h + 1.4, z), 0.075, concrete, 0.);
+            p.block(vec3(x, h + 1.4, z), Vec3::splat(0.12), amber());
+        }
+        for lane in 0..3 {
+            let rail = lane_x(lane) + side * 0.58;
+            scene.alloy.block(
+                vec3(rail, 0.037, (near - FAR) * 0.5),
+                vec3(0.095, 0.074, FAR + near),
+                mix(teal(), spec(), 0.48 + ctx.feat.treble * 0.27),
+            );
+        }
     }
-    // The beam hangs LOW over the tracks — that's why the runner slides.
-    seg3d(vec3(-(TRENCH_HALF - 0.35), GANTRY_Y, z), vec3(TRENCH_HALF - 0.35, GANTRY_Y, z), 0.16, post);
-    seg3d(vec3(-(TRENCH_HALF - 0.4), GANTRY_Y + 0.55, z), vec3(TRENCH_HALF - 0.4, GANTRY_Y + 0.55, z), 0.10, post);
-    // Signal heads over each lane, warming as the runner arrives.
-    for l in 0..3i8 {
-        let c = mix(mix(teal_deep(), teal(), mid), amber_glow(), near);
-        draw_cube(vec3(lane_x(l), GANTRY_Y + 0.28, z), vec3(0.22, 0.22, 0.12), None, fog(c, -z));
+    for i in -1..38 {
+        let z = d.rem_euclid(2.3) - i as f32 * 2.3;
+        p.block(
+            vec3(0., 0.014, z),
+            vec3(7.4, 0.025, 0.23),
+            mix(ink(), slate(), 0.72),
+        );
+    }
+}
+
+fn train(m: &mut Scene, tr: &Train, z: f32, ctx: &FrameCtx) {
+    let x = lane_x(tr.lane);
+    let len = tr.len;
+    let near = if tr.hero {
+        (1. - (tr.beat_t - ctx.time).abs() / 0.26).max(0.)
+    } else {
+        0.
+    };
+    let accent = if tr.seed % 2 == 0 { teal() } else { amber() };
+    let body = mix(mix(spec(), accent, 0.25 + near * 0.16), slate(), 0.49);
+    let glass = mix(ink(), teal_deep(), 0.21);
+    let center = vec3(x, 1.2, z);
+    let half = TRAIN_W * 0.5;
+    let h = TRAIN_H - 1.2;
+    // Rounded stainless capsule with a stepped nose, window ribbon and skirt.
+    m.alloy.loft(
+        center,
+        [Vec3::X, Vec3::Y, Vec3::Z],
+        &[
+            (-len, 0., 0.),
+            (-len, half * 0.86, h * 0.89),
+            (-len + 0.4, half, h),
+            (-0.6, half, h),
+            (-0.16, half * 0.96, h * 0.94),
+            (0., 0.76, 0.86),
+            (0., 0., 0.),
+        ],
+        20,
+        body,
+    );
+    let p = &mut m.enamel;
+    // Roof service panels, air intakes and lengthwise accent strips.
+    for i in 0..((len - 1.0) / 3.4) as i32 {
+        let center = vec3(x, TRAIN_H, z - 2.0 - i as f32 * 3.4);
+        m.panels.block(
+            center,
+            vec3(0.81, 0.119, 1.68),
+            mix(slate(), teal_deep(), 0.54),
+        );
+        for j in -3..=3 {
+            let rib = center + vec3(0., 0.059, j as f32 * 0.174);
+            p.beam(rib - Vec3::X * 0.33, rib + Vec3::X * 0.33, 0.054, glass, 0.);
+        }
+    }
+    p.block(
+        vec3(x, 0.23, z - len * 0.5),
+        vec3(1.48, 0.4, len - 0.11),
+        glass,
+    );
+    p.block(vec3(x, 1.485, z + 0.002), vec3(1.39, 0.62, 0.045), glass);
+    p.block(vec3(x, 0.69, z + 0.008), vec3(1.3, 0.24, 0.039), glass);
+    p.beam(
+        vec3(x - 0.45, 1.935, z),
+        vec3(x + 0.45, 1.935, z),
+        0.041,
+        accent,
+        1.8,
+    );
+    for side in [-1., 1.] {
+        let lamp = vec3(x + side * 0.5, 0.69, z + 0.04);
+        p.beam(
+            lamp - Vec3::X * 0.122,
+            lamp + Vec3::X * 0.122,
+            0.086,
+            mix(spec(), amber_glow(), 0.24),
+            1.32 + ctx.feat.bass + near,
+        );
+        p.beam(
+            vec3(x + side * 0.65, 1.989, z - 0.59),
+            vec3(x + side * 0.65, 1.989, z - len + 0.46),
+            0.045,
+            accent,
+            0.64,
+        );
+        let flank = x + side * half;
+        p.beam(
+            vec3(flank, 1.075, z - 0.46),
+            vec3(flank, 1.075, z - len + 0.42),
+            0.087,
+            accent,
+            0.8 + near,
+        );
+        for i in 0..((len - 1.) / 1.5) as i32 {
+            let wz = z - 1.21 - i as f32 * 1.5;
+            p.block(
+                vec3(flank - side * 0.06, 1.492, wz),
+                vec3(0.135, 0.56, 1.24),
+                glass,
+            );
+            let tint = mix(teal_deep(), spec(), 0.13 + hash01(i * 7 + tr.seed) * 0.48);
+            p.block(
+                vec3(flank + side * 0.01, 1.51, wz),
+                vec3(0.016, 0.43, 1.085),
+                tint,
+            );
+        }
     }
 }
 
@@ -411,82 +670,11 @@ impl Mode for Surfer {
 
         // World speed follows the loudness curve; integrating it puts every
         // event in cumulative-distance space, so beats arrive frame-exact.
-        self.dist.clear();
-        self.dist.push(0.0);
-        let mut d = 0.0f32;
-        for h in 0..p.rms.len() {
-            let speed = BASE_SPEED * (0.6 + 0.9 * p.loudness_at(h as f32 * p.hop_dt));
-            d += speed * p.hop_dt;
-            self.dist.push(d);
-        }
-        self.total_d = d;
+        self.dist = course::distances(p, BASE_SPEED);
+        self.total_d = *self.dist.last().unwrap();
+        let evs = course::build_course(p, &self.dist, track.duration(), MIN_GAP_M);
 
-        // ---- 1) type + quantise the beats -----------------------------------
-        // Tempo period from inter-onset intervals (median folded into 0.30..0.85s)
-        // so events snap to the half-beat grid instead of jittering around it.
-        let mut iois: Vec<f32> =
-            p.beats.windows(2).map(|w| w[1].t - w[0].t).filter(|x| *x > 0.05).collect();
-        iois.sort_by(|a, b| a.total_cmp(b));
-        let mut period = if iois.is_empty() { 0.5 } else { iois[iois.len() / 2] };
-        while period > 0.85 {
-            period *= 0.5;
-        }
-        while period < 0.30 {
-            period *= 2.0;
-        }
-        let half = period * 0.5;
-
-        #[derive(Clone, Copy, PartialEq)]
-        enum Want {
-            Train,
-            Jump,
-            Slide,
-        }
-        struct Raw {
-            d: f32,
-            t: f32,
-            want: Want,
-            strength: f32,
-        }
-        let mut raw: Vec<Raw> = Vec::new();
-        for b in &p.beats {
-            if b.t < 1.6 || b.t > track.duration() - 1.2 {
-                continue;
-            }
-            let mut t = b.t;
-            let q = (t / half).round() * half;
-            if (q - t).abs() < half * 0.35 {
-                t = q;
-            }
-            let bass = ((b.strength - 1.3) / 2.7).clamp(0.0, 1.0);
-            let (mid, treb) = (p.mid_at(t), p.treble_at(t));
-            // Heavy hits are the trains (the hero dodges); bright hits jump;
-            // the sustained body of the song ducks under the gantries.
-            let want = if bass >= 0.45 {
-                Want::Train
-            } else if treb >= mid {
-                Want::Jump
-            } else {
-                Want::Slide
-            };
-            raw.push(Raw { d: self.dist_at(t), t, want, strength: b.strength });
-        }
-        raw.sort_by(|a, b| a.d.total_cmp(&b.d));
-
-        // ---- 2) min-gap sweep in distance (disjoint move windows) -----------
-        let mut evs: Vec<Raw> = Vec::new();
-        for e in raw {
-            match evs.last_mut() {
-                Some(prev) if e.d - prev.d < MIN_GAP_M => {
-                    if e.strength > prev.strength {
-                        *prev = e;
-                    }
-                }
-                _ => evs.push(e),
-            }
-        }
-
-        // ---- 3) lane pass: place trains, pick dodge targets -----------------
+        // Place trains and pick dodge targets.
         // Walk the events in order carrying the runner's lane; a train blocks
         // the CURRENT lane and the dodge lands on the beat. The occupancy
         // ledger keeps every chosen target lane clear for the whole stay
@@ -496,47 +684,58 @@ impl Mode for Surfer {
         self.slides.clear();
         self.barriers.clear();
         self.trains.clear();
-        let mut occ: Vec<(i8, f32, f32)> = Vec::new();
         let mut cur: i8 = 1;
         for (ei, e) in evs.iter().enumerate() {
-            match e.want {
-                Want::Train => {
+            match e.kind {
+                Kind::Block => {
                     let mut cands: Vec<i8> = [cur - 1, cur + 1]
                         .into_iter()
                         .filter(|l| (0..3).contains(l))
-                        .filter(|&l| !occupied(&occ, l, e.d - SWERVE_M - 2.0, e.d + 18.0))
+                        .filter(|&l| !occupied(&self.trains, l, e.d - SWERVE_M - 5.0, e.d + 21.0))
                         .collect();
                     if cands.is_empty() {
                         // Boxed in — the hit lands as a jump instead.
                         self.jumps.push((e.d, e.strength));
-                        self.barriers.push((cur, e.d));
                         continue;
                     }
                     // Prefer drifting back toward the centre lane for framing.
                     cands.sort_by_key(|&l| (l - 1).abs());
-                    let to = if cands.len() > 1 && hash01(ei as i32 * 17) < 0.35 { cands[1] } else { cands[0] };
+                    let to = if cands.len() > 1 && hash01(ei as i32 * 17) < 0.35 {
+                        cands[1]
+                    } else {
+                        cands[0]
+                    };
                     let sn = ((e.strength - 1.3) / 2.7).clamp(0.0, 1.0);
                     let len = 15.0 + sn * 11.0;
                     let d0 = e.d + 2.0; // the nose sits just past the dodge point
-                    self.trains.push(Train { lane: cur, d0, len, beat_t: e.t, hero: true, seed: ei as i32 });
-                    occ.push((cur, d0 - 3.0, d0 + len + 3.0));
-                    self.swerves.push(Swerve { d: e.d, from: cur, to });
+                    self.trains.push(Train {
+                        lane: cur,
+                        d0,
+                        len,
+                        beat_t: e.t,
+                        hero: true,
+                        seed: ei as i32,
+                    });
+
+                    self.swerves.push(Swerve {
+                        d: e.d,
+                        from: cur,
+                        to,
+                    });
                     cur = to;
                 }
-                Want::Jump => {
+                Kind::Wave | Kind::Pit => {
                     self.jumps.push((e.d, e.strength));
-                    self.barriers.push((cur, e.d));
                 }
-                Want::Slide => {
+                Kind::Loop => {
                     self.slides.push((e.d, e.strength));
                 }
             }
         }
 
-        // ---- 4) scenery (parked trains + dressing hurdles) ------------------
         self.build_scenery();
 
-        // ---- 5) coins on treble runs, laid on the runner's own future path --
+        // Place coins directly along the future path.
         self.coins.clear();
         let mut last_coin = -1.0f32;
         for h in 0..p.rms.len() {
@@ -562,12 +761,23 @@ impl Mode for Surfer {
         self.lean_s = 0.0;
         self.px_s = 0.0;
         self.py_s = 0.0;
-        self.slide_s = 0.0;
+        self.last_t = 0.0;
         self.run_phase = 0.0;
     }
 
     fn update(&mut self, ctx: &FrameCtx) {
         let dt = ctx.dt;
+        let jumped = ctx.time < self.last_t || ctx.time - self.last_t > dt.max(0.0) + 0.15;
+        self.last_t = ctx.time;
+        if jumped {
+            self.sparkles.clear();
+            self.prev_collected = self.coins.partition_point(|c| c.t <= ctx.time);
+            self.px_s = self.lane_x_at(self.dist_at(ctx.time));
+            self.py_s = self.jump_y_at(self.dist_at(ctx.time));
+            self.cam_kick = 0.0;
+            self.cam_kick_s = 0.0;
+            self.lean_s = 0.0;
+        }
         // Beats nudge the camera through a fast envelope + a low-passed follower.
         self.cam_kick = (self.cam_kick - dt * 4.0).max(0.0);
         if let Some(s) = ctx.feat.beat {
@@ -579,15 +789,15 @@ impl Mode for Surfer {
         let px = self.lane_x_at(d_now);
         let py = self.jump_y_at(d_now);
         // Lean into the lane change: the x-derivative of the path.
-        let raw_lean = ((self.lane_x_at(d_now + 1.6) - self.lane_x_at(d_now - 1.6)) * 0.16).clamp(-0.38, 0.38);
+        let raw_lean =
+            ((self.lane_x_at(d_now + 1.6) - self.lane_x_at(d_now - 1.6)) * 0.16).clamp(-0.38, 0.38);
         let raw_fov = 58.0 + ctx.feat.rms * 9.0 + self.cam_kick_s * 12.0;
         let ks = 1.0 - (-dt * 10.0).exp();
         self.px_s += (px - self.px_s) * ks;
         self.py_s += (py - self.py_s) * (1.0 - (-dt * 8.0).exp());
         self.lean_s += (raw_lean - self.lean_s) * (1.0 - (-dt * 7.0).exp());
         self.fov_s += (raw_fov - self.fov_s) * (1.0 - (-dt * 8.0).exp());
-        self.slide_s += (self.slide_k_at(d_now) - self.slide_s) * (1.0 - (-dt * 11.0).exp());
-        self.run_phase += dt * (BASE_SPEED * 0.72) * (0.7 + ctx.feat.rms * 0.5);
+        self.run_phase = (d_now * 0.76) % std::f32::consts::TAU;
 
         // Coins collected since last frame -> sparkles where they were.
         let collected = self.coins.partition_point(|c| c.t <= ctx.time);
@@ -626,47 +836,15 @@ impl Mode for Surfer {
         let px = self.px_s;
         let py = self.py_s;
 
-        // ================= 2D backdrop ======================================
-        view::apply_screen_camera();
-        clear_background(ink());
-        let (sw, sh) = (view::screen_w(), view::screen_h());
-        let horizon_y = sh * 0.50;
-        let strips = 14;
-        for i in 0..strips {
-            let k = i as f32 / strips as f32;
-            draw_rectangle(0.0, horizon_y * k, sw, horizon_y / strips as f32 + 1.0, mix(ink(), HORIZON, k));
-        }
-        // A low dusk sun, off-centre — many low-alpha rings so the halo fades
-        // without banding, then a cream core.
-        let (sunx, suny) = (sw * 0.62, horizon_y * 0.78);
-        for k in 0..8 {
-            let f = 1.0 - k as f32 / 8.0;
-            draw_circle(sunx, suny, sh * (0.038 + f * 0.085), with_alpha(amber(), 0.02 + 0.028 * (1.0 - f) + feat.bass * 0.008));
-        }
-        draw_circle(sunx, suny, sh * 0.036, with_alpha(mix(amber_glow(), spec(), 0.5), 0.88));
-        // Stars in two loose drifts, twinkling on treble.
-        let star_px = (sh / 760.0 * 2.0).max(1.5);
-        for i in 0..48 {
-            let cx = if hash01(i * 7) < 0.62 { sw * 0.24 } else { sw * 0.78 };
-            let x = cx + (hash01(i * 3 + 1) - 0.5) * sw * 0.5;
-            let y = hash01(i * 3 + 2) * horizon_y * 0.75;
-            let tw = 0.5 + 0.5 * ((t * (1.0 + hash01(i) * 3.0) + i as f32).sin());
-            draw_rectangle(x, y, star_px, star_px, with_alpha(spec(), (0.07 + 0.30 * feat.treble) * tw));
-        }
-        // City skyline silhouette breathing with the bands.
-        let n = feat.bands.len();
-        let bw = sw / n as f32;
-        for (i, &e) in feat.bands.iter().enumerate() {
-            let h = sh * (0.015 + e * e * 0.08);
-            draw_rectangle(i as f32 * bw, horizon_y - h, bw * 0.94, h, Color::new(0.10, 0.09, 0.12, 1.0));
-        }
-        draw_rectangle(0.0, horizon_y, sw, sh - horizon_y, HORIZON);
-
-        // ================= 3D pass ==========================================
-        let cam_pos = vec3(px * 0.72, self.p_cam_h + py * 0.28 + self.cam_kick_s * 0.10, 5.6);
+        sky(World::Metro, px, ctx);
+        let cam_pos = vec3(
+            px * 0.72,
+            self.p_cam_h + py * 0.28 + self.cam_kick_s * 0.10,
+            4.75,
+        );
         set_camera(&Camera3D {
             position: cam_pos,
-            target: vec3(px * 0.88, 1.15 + py * 0.42, -8.0),
+            target: vec3(px * 0.88, 1.1 + py * 0.42, -8.0),
             up: vec3(self.lean_s * 0.22, 1.0, 0.0).normalize(),
             fovy: self.fov_s.to_radians(),
             aspect: Some(view::screen_w() / view::screen_h()),
@@ -674,312 +852,181 @@ impl Mode for Surfer {
             ..Default::default()
         });
 
-        // ---- the trench: a wet-chrome roadbed between Panel platform slabs.
-        // UV v rides the absolute distance, so the surfaces stream past. The
-        // key light matches the backdrop sun (up, ahead-right), so the polished
-        // bed and the train flanks mirror a hot streak of it.
-        let (zn, zf) = (6.0f32, -FAR);
-        let vrate = 0.085;
-        let light_dir = vec3(-0.25, -0.72, 0.38);
-        let light_color = { let c = mix(amber(), spec(), 0.45); vec3(c.r, c.g, c.b) * 1.6 };
-        let ambient = { let s = mix(slate(), teal_deep(), 0.5); vec3(s.r, s.g, s.b) * 1.7 };
-        fn quad_into(cv: &mut Vec<Vertex>, ci: &mut Vec<u16>, c: [Vec3; 4], uv: [(f32, f32); 4], nrm: Vec3, col: Color) {
-            let b = cv.len() as u16;
-            for k in 0..4 {
-                let mut v = Vertex::new(c[k].x, c[k].y, c[k].z, uv[k].0, uv[k].1, col);
-                v.normal = vec4(nrm.x, nrm.y, nrm.z, 0.0);
-                cv.push(v);
-            }
-            ci.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-        }
-        let (v0, v1) = ((d_now - zn) * vrate, (d_now - zf) * vrate);
-        // Wet polished bed — bright enough albedo that the mirror term shows.
-        let bed_c = mix(slate(), teal(), 0.34);
-        let plat_c = mix(slate(), teal(), 0.30);
-        let face_c = mix(slate(), ink(), 0.25);
-        let mut bed_v: Vec<Vertex> = Vec::with_capacity(4);
-        let mut bed_i: Vec<u16> = Vec::new();
-        quad_into(
-            &mut bed_v,
-            &mut bed_i,
-            [vec3(-TRENCH_HALF, 0.0, zn), vec3(TRENCH_HALF, 0.0, zn), vec3(TRENCH_HALF, 0.0, zf), vec3(-TRENCH_HALF, 0.0, zf)],
-            [(0.0, v0), (1.2, v0), (1.2, v1), (0.0, v1)],
-            vec3(0.0, 1.0, 0.0),
-            bed_c,
-        );
-        material3d::bind(
-            material3d::Surface::Chrome,
-            &material3d::LitParams {
-                cam: cam_pos,
-                light_dir,
-                light_color,
-                ambient,
-                horizon: HORIZON,
-                metal: 1.0,
-                rough: 1.6, // wet asphalt: mirror-ish but diffused
-                tile: vec2(1.2, 1.0),
-                pulse: 0.0, // the ground is static — the music is read by the actors
-            },
-        );
-        draw_mesh(&Mesh { vertices: bed_v, indices: bed_i, texture: None });
-        let mut cv: Vec<Vertex> = Vec::with_capacity(16);
-        let mut ci: Vec<u16> = Vec::new();
-        for side in [-1.0f32, 1.0] {
-            let x0 = side * TRENCH_HALF;
-            let x1 = side * (TRENCH_HALF + 4.4);
-            // platform face (the trench wall)
-            quad_into(
-                &mut cv,
-                &mut ci,
-                [vec3(x0, 0.0, zn), vec3(x0, 0.85, zn), vec3(x0, 0.85, zf), vec3(x0, 0.0, zf)],
-                [(0.0, v0), (0.2, v0), (0.2, v1), (0.0, v1)],
-                vec3(-side, 0.0, 0.0),
-                face_c,
-            );
-            // platform top
-            quad_into(
-                &mut cv,
-                &mut ci,
-                [vec3(x0, 0.85, zn), vec3(x1, 0.85, zn), vec3(x1, 0.85, zf), vec3(x0, 0.85, zf)],
-                [(0.0, v0), (0.8, v0), (0.8, v1), (0.0, v1)],
-                vec3(0.0, 1.0, 0.0),
-                plat_c,
-            );
-        }
-        material3d::bind(
-            material3d::Surface::Panel,
-            &material3d::LitParams {
-                cam: cam_pos,
-                light_dir,
-                light_color,
-                ambient,
-                horizon: HORIZON,
-                metal: 0.35,
-                rough: 0.95,
-                tile: vec2(1.0, 1.0),
-                pulse: 0.0,
-            },
-        );
-        draw_mesh(&Mesh { vertices: cv, indices: ci, texture: None });
-        material3d::unbind();
+        let mut m = Scene::default();
+        m.deck(World::Metro, TRENCH_HALF, d_now, FAR, self.lane_x_at(d_now));
+        station(&mut m, d_now, ctx);
 
-        // ---- ties + rails (the tracks stream underfoot) --------------------
-        // Ties are a whisper — dark enough to carry the streaming motion, light
-        // enough not to zebra-stripe the bed — and they run to the fog line.
-        let tie_gap = 2.6;
-        let mut td = ((d_now - 4.0) / tie_gap).ceil() * tie_gap;
-        while td < d_now + FAR * 0.95 {
-            let z = -(td - d_now);
-            draw_plane(vec3(0.0, 0.012, z), vec2(TRENCH_HALF - 0.25, 0.11), None, fog(mix(slate(), ink(), 0.45), -z));
-            td += tie_gap;
-        }
-        let glint = (0.25 + feat.treble * 0.6).min(1.0);
-        for l in 0..3i8 {
-            for off in [-0.55f32, 0.55] {
-                let x = lane_x(l) + off;
-                let mut z = 4.0f32;
-                while z > -FAR {
-                    let z1 = (z - 7.0).max(-FAR);
-                    let c = fog(mix(teal(), spec(), glint * 0.4), -(z + z1) * 0.5);
-                    draw_line_3d(vec3(x, 0.05, z), vec3(x, 0.05, z1), c);
-                    z = z1;
-                }
-            }
-        }
-
-        // ---- platform props: pillars, lamps, buildings ----------------------
-        let prop_gap = 15.0;
-        let mut k0 = ((d_now - 6.0) / prop_gap).ceil() as i32;
-        loop {
-            let pd = k0 as f32 * prop_gap;
-            let z = -(pd - d_now);
+        // Visibility queries remain bounded even near the end of a long mix.
+        let first = self.trains.partition_point(|tr| tr.d0 < d_now - 36.);
+        for tr in &self.trains[first..] {
+            let z = d_now - tr.d0;
             if z < -FAR {
                 break;
             }
-            let side = if k0 % 2 == 0 { -1.0 } else { 1.0 };
-            let x = side * (TRENCH_HALF + 1.1);
-            // pillar + lamp head (lamps breathe with the mids)
-            draw_cube(vec3(x, 2.0, z), vec3(0.26, 4.0 - 1.7, 0.26), None, fog(mix(slate(), teal_deep(), 0.5), -z));
-            let lamp = mix(mix(teal_deep(), amber(), 0.3), amber_glow(), (feat.mid * 0.8).min(1.0));
-            draw_cube(vec3(x - side * 0.45, 3.05, z), vec3(0.55, 0.09, 0.09), None, fog(mix(slate(), ink(), 0.3), -z));
-            draw_cube(vec3(x - side * 0.75, 2.95, z), vec3(0.16, 0.10, 0.16), None, fog(lamp, -z));
-            k0 += 1;
+            if z - tr.len < 4.75 {
+                train(&mut m, tr, z, ctx);
+            }
         }
-        // Buildings behind the platforms, windows lit by the mids.
-        let b_gap = 19.0;
-        let mut kb = ((d_now - 10.0) / b_gap).ceil() as i32;
-        loop {
-            let bd = kb as f32 * b_gap;
-            let z = -(bd - d_now);
+        let first = self.barriers.partition_point(|&(_, d)| d < d_now - 2.0);
+        for &(lane, d) in &self.barriers[first..] {
+            let z = d_now - d;
             if z < -FAR {
                 break;
             }
-            // Skip buildings close to the camera plane: at 19 m spacing a slab
-            // can otherwise loom right beside the lens and fill the sky.
-            if z > -10.0 {
-                kb += 1;
-                continue;
+            let x = lane_x(lane);
+            for side in [-1., 1.] {
+                let foot = vec3(x + side * 0.84, 0., z);
+                m.panels
+                    .beam(foot, foot + Vec3::Y * 0.64, 0.126, teal_deep(), 0.);
+                m.enamel.beam(
+                    vec3(x, 0.76, z + 0.069),
+                    vec3(x + side * 0.48, 0.48, z + 0.069),
+                    0.078,
+                    amber_glow(),
+                    1.6,
+                );
             }
-            for side in [-1.0f32, 1.0] {
-                let hsh = kb * 13 + if side < 0.0 { 7 } else { 19 };
-                let w = 3.2 + hash01(hsh) * 2.6;
-                let h = 3.5 + hash01(hsh * 3) * 6.5;
-                let x = side * (TRENCH_HALF + 6.8 + hash01(hsh * 5) * 2.0);
-                draw_cube(vec3(x, 0.85 + h * 0.5, z), vec3(w, h, w * 0.8), None, fog(mix(ink(), slate(), 0.65), -z));
-                // two lit window strips on the trackside face
-                let win = mix(slate(), amber_glow(), 0.12 + feat.mid * 0.45);
-                for wy in [0.35f32, 0.65] {
-                    draw_cube(
-                        vec3(x - side * (w * 0.5 + 0.02), 0.85 + h * wy, z),
-                        vec3(0.04, 0.22, w * 0.55),
-                        None,
-                        fog(win, -z),
-                    );
-                }
+            m.panels
+                .block(vec3(x, 0.565, z), vec3(1.91, 0.29, 0.13), slate());
+        }
+        let first = self.slides.partition_point(|&(d, _)| d < d_now - 1.6);
+        for &(d, _) in &self.slides[first..] {
+            let z = d_now - d;
+            if z < -FAR {
+                break;
             }
-            kb += 1;
+            // Only the occupied lane receives the low gate. The overhead
+            // cross-member clears a train on either side.
+            let x = lane_x(self.lane_at(d));
+            m.panels
+                .block(vec3(0., 3.44, z), vec3(7.95, 0.23, 0.24), teal_deep());
+            for side in [-1., 1.] {
+                m.panels.block(
+                    vec3(3.88 * side, 1.73, z),
+                    vec3(0.18, 3.46, 0.26),
+                    teal_deep(),
+                );
+                m.panels.block(
+                    vec3(x + side * 0.77, 2.47, z),
+                    vec3(0.084, 1.88, 0.11),
+                    teal_deep(),
+                );
+                m.enamel.beam(
+                    vec3(x, GANTRY_Y + 0.115, z + 0.105),
+                    vec3(x + side * 0.43, GANTRY_Y + 0.41, z + 0.105),
+                    0.073,
+                    amber_glow(),
+                    1.8,
+                );
+            }
+            m.panels
+                .block(vec3(x, GANTRY_Y + 0.25, z), vec3(1.98, 0.5, 0.20), slate());
         }
 
-        // ---- trains: chrome bodies (one lit mesh for all visible cars) ------
-        // The whole skin is near-mirror metal: the flanks pick up the graded
-        // sky, the sun streak sweeps along a car as it passes, and a hero
-        // train flushes warm right at its dodge beat (vertex tint = F0).
-        let mut tv: Vec<Vertex> = Vec::new();
-        let mut ti: Vec<u16> = Vec::new();
-        let mut visible: Vec<(usize, f32, f32)> = Vec::new(); // (train idx, z_nose, z_tail)
-        for (i, tr) in self.trains.iter().enumerate() {
-            let z_nose = -(tr.d0 - d_now);
-            let z_tail = -(tr.d0 + tr.len - d_now);
-            if z_tail > 2.5 || z_nose < -FAR {
-                continue;
-            }
-            visible.push((i, z_nose, z_tail));
-            let x = lane_x(tr.lane);
-            let (x0, x1) = (x - TRAIN_W * 0.5, x + TRAIN_W * 0.5);
-            let (y0, y1) = (0.22f32, TRAIN_H);
-            let tint = match tr.seed.rem_euclid(3) {
-                0 => mix(spec(), teal(), 0.38),
-                1 => mix(spec(), slate(), 0.42),
-                _ => mix(spec(), style::active().ember_shadow, 0.35),
-            };
-            let near = if tr.hero { (1.0 - ((tr.beat_t - t).abs() / 0.22).min(1.0)).max(0.0) } else { 0.0 };
-            let c = mix(tint, amber(), near * 0.55);
-            let (u0, u1) = (tr.d0 * 0.08, (tr.d0 + tr.len) * 0.08);
-            let q = |tv: &mut Vec<Vertex>, ti: &mut Vec<u16>, cs: [Vec3; 4], uv: [(f32, f32); 4], n: Vec3| {
-                quad_into(tv, ti, cs, uv, n, c);
-            };
-            // flanks
-            q(&mut tv, &mut ti, [vec3(x0, y0, z_nose), vec3(x0, y1, z_nose), vec3(x0, y1, z_tail), vec3(x0, y0, z_tail)], [(u0, 0.0), (u0, 0.8), (u1, 0.8), (u1, 0.0)], vec3(-1.0, 0.0, 0.0));
-            q(&mut tv, &mut ti, [vec3(x1, y0, z_nose), vec3(x1, y0, z_tail), vec3(x1, y1, z_tail), vec3(x1, y1, z_nose)], [(u0, 0.0), (u1, 0.0), (u1, 0.8), (u0, 0.8)], vec3(1.0, 0.0, 0.0));
-            // roof
-            q(&mut tv, &mut ti, [vec3(x0, y1, z_nose), vec3(x1, y1, z_nose), vec3(x1, y1, z_tail), vec3(x0, y1, z_tail)], [(u0, 0.0), (u0, 0.6), (u1, 0.6), (u1, 0.0)], vec3(0.0, 1.0, 0.0));
-            // nose + tail caps
-            q(&mut tv, &mut ti, [vec3(x0, y0, z_nose), vec3(x1, y0, z_nose), vec3(x1, y1, z_nose), vec3(x0, y1, z_nose)], [(0.0, 0.0), (0.6, 0.0), (0.6, 0.8), (0.0, 0.8)], vec3(0.0, 0.0, 1.0));
-            q(&mut tv, &mut ti, [vec3(x0, y0, z_tail), vec3(x0, y1, z_tail), vec3(x1, y1, z_tail), vec3(x1, y0, z_tail)], [(0.0, 0.0), (0.0, 0.8), (0.6, 0.8), (0.6, 0.0)], vec3(0.0, 0.0, -1.0));
-        }
-        if !tv.is_empty() {
-            material3d::bind(
-                material3d::Surface::Chrome,
-                &material3d::LitParams {
-                    cam: cam_pos,
-                    light_dir,
-                    light_color,
-                    ambient,
-                    horizon: HORIZON,
-                    metal: 1.0,
-                    rough: 0.9,
-                    tile: vec2(1.0, 1.0),
-                    pulse: feat.bass * 0.25,
-                },
-            );
-            draw_mesh(&Mesh { vertices: tv, indices: ti, texture: None });
-            material3d::unbind();
-        }
-        // Unlit accents over the chrome: dark skirt, window band, headlights.
-        for &(i, z_nose, z_tail) in &visible {
-            let tr = &self.trains[i];
-            let x = lane_x(tr.lane);
-            let zc = (z_nose + z_tail) * 0.5;
-            let dist = -zc;
-            let near = if tr.hero { (1.0 - ((tr.beat_t - t).abs() / 0.22).min(1.0)).max(0.0) } else { 0.0 };
-            draw_cube(vec3(x, 0.12, zc), vec3(TRAIN_W * 0.92, 0.24, tr.len * 0.995), None, fog(mix(ink(), slate(), 0.4), dist));
-            let win = mix(mix(slate(), spec(), 0.18), amber_glow(), (0.1 + feat.mid * 0.6).min(1.0));
-            for side in [-1.0f32, 1.0] {
-                draw_cube(vec3(x + side * (TRAIN_W * 0.5 + 0.012), 1.55, zc), vec3(0.03, 0.34, tr.len * 0.88), None, fog(win, dist));
-            }
-            // headlights flaring with the bass (hero trains flare hardest)
-            let flare = (0.25 + feat.bass * 0.6 + near * 0.6).min(1.2);
-            let hl = mix(amber(), spec(), 0.55);
-            for side in [-1.0f32, 1.0] {
-                draw_cube(vec3(x + side * 0.5, 0.75, z_nose + 0.02), vec3(0.22, 0.22, 0.05), None, with_alpha(hl, (0.5 + flare * 0.4).min(1.0)));
-            }
-            if flare > 0.6 && z_nose < 1.0 {
-                draw_cube(vec3(x, 0.8, z_nose + 0.15), vec3(TRAIN_W * 0.9, 1.1, 0.02), None, with_alpha(hl, (flare - 0.6) * 0.25));
-            }
-        }
-
-        // ---- hurdles + gantries ---------------------------------------------
-        for &(l, bd) in &self.barriers {
-            let z = -(bd - d_now);
-            if !(-FAR..=2.5).contains(&z) {
-                continue;
-            }
-            let near = (1.0 - ((bd - d_now).abs() / 6.0).min(1.0)).max(0.0);
-            draw_hurdle(lane_x(l), z, near * 0.7);
-        }
-        for &(sd, _) in &self.slides {
-            let z = -(sd - d_now);
-            if !(-FAR..=2.5).contains(&z) {
-                continue;
-            }
-            let near = (1.0 - ((sd - d_now).abs() / 7.0).min(1.0)).max(0.0);
-            draw_gantry(z, near, feat.mid);
-        }
-
-        // ---- coins ------------------------------------------------------------
         if self.p_coins > 0.5 {
-            let spin = t * 3.0 + feat.treble * 5.0;
-            for (i, c) in self.coins.iter().enumerate().skip(self.prev_collected) {
-                let z = -(c.d - d_now);
-                if !(-FAR * 0.75..=1.5).contains(&z) {
-                    continue;
+            let first = self.coins.partition_point(|c| c.t <= t);
+            for (i, c) in self.coins.iter().enumerate().skip(first) {
+                let z = d_now - c.d;
+                if z < -FAR * 0.8 {
+                    break;
                 }
-                let a = spin + i as f32 * 0.7;
-                let r = 0.20;
-                let e1 = vec3(a.cos() * r * 2.0, 0.0, a.sin() * r * 2.0);
-                let e2 = vec3(0.0, r * 2.0, 0.0);
-                let e3 = vec3(-a.sin() * 0.05, 0.0, a.cos() * 0.05);
-                let gold = fog(mix(amber(), spec(), 0.15 + 0.3 * feat.treble), -z);
-                let origin = vec3(c.x, c.y, z) - e1 / 2.0 - e2 / 2.0 - e3 / 2.0;
-                draw_affine_parallelepiped(origin, e1, e2, e3, None, gold);
+                let a = t * 3.0 + i as f32 * 0.7;
+                let right = vec3(a.cos(), 0., a.sin());
+                let normal = right.cross(Vec3::Y);
+                let basis = [right, Vec3::Y, normal];
+                let center = vec3(c.x, c.y, z);
+                m.alloy.loft(
+                    center,
+                    basis,
+                    &[
+                        (-0.035, 0., 0.),
+                        (-0.03, 0.17, 0.17),
+                        (0., 0.204, 0.204),
+                        (0.03, 0.17, 0.17),
+                        (0.035, 0., 0.),
+                    ],
+                    16,
+                    amber_glow(),
+                );
+                let front = center + normal * normal.z.signum() * 0.038;
+                m.enamel.beam(
+                    front - Vec3::Y * 0.088,
+                    front + Vec3::Y * 0.088,
+                    0.04,
+                    spec(),
+                    1.3 + feat.treble,
+                );
+            }
+            for s in &self.sparkles {
+                let p = vec3(s.x, s.y, d_now - s.d);
+                m.enamel.beam(
+                    p,
+                    p + Vec3::Y * s.life * 0.23,
+                    0.039 * s.life,
+                    amber_glow(),
+                    1.7,
+                );
             }
         }
-        for s in &self.sparkles {
-            let z = -(s.d - d_now);
-            let k = (s.life / 0.5).clamp(0.0, 1.0);
-            draw_cube(vec3(s.x, s.y, z), vec3(0.07, 0.07, 0.07) * k, None, fog(mix(amber_glow(), spec(), 0.5), -z));
+        let jump = self.jump_y_at(d_now);
+        let slide = self.slide_k_at(d_now);
+        let runner_x = self.lane_x_at(d_now);
+        let bounce = self.run_phase.sin().powi(2) * 0.041 * (1. - slide);
+        runner(
+            &mut m,
+            vec3(runner_x, jump + bounce + 0.032, 0.),
+            self.lean_s,
+            self.run_phase,
+            jump / JUMP_APEX,
+            slide,
+            feat.mid,
+        );
+        m.draw(World::Metro, cam_pos, feat.bass * 0.46);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_does_not_spawn_old_pickups() {
+        let mut track = course::test_track();
+        track.profile.treb.fill(0.8);
+        let mut game = Surfer::new();
+        game.reset(&track);
+        let feat = crate::analysis::Features::default();
+        let time = 14.2;
+        game.update(&FrameCtx {
+            wave: &[],
+            feat: &feat,
+            track: &track,
+            time,
+            dt: 1. / 60.,
+        });
+        assert!(!game.coins.is_empty());
+        assert!(game.sparkles.is_empty());
+        assert_eq!(game.px_s, game.lane_x_at(game.dist_at(time)));
+    }
+
+    #[test]
+    fn lane_changes_finish_on_time_and_do_not_enter_traffic() {
+        let mut game = Surfer::new();
+        game.reset(&course::test_track());
+        assert!(!game.swerves.is_empty() && !game.slides.is_empty());
+        for density in [0., 1., 2.] {
+            game.set_param("Traffic", density);
+            for tr in &game.trains {
+                if tr.hero {
+                    let dodge = game.dist_at(tr.beat_t);
+                    assert_eq!(game.lane_x_at(dodge - SWERVE_M), lane_x(tr.lane));
+                    assert_eq!((game.lane_x_at(dodge) - lane_x(tr.lane)).abs(), LANE_W);
+                }
+                for i in 0..=64 {
+                    let d = tr.d0 + tr.len * i as f32 / 64.;
+                    assert!((game.lane_x_at(d) - lane_x(tr.lane)).abs() > TRAIN_W * 0.5 + 0.29);
+                }
+            }
         }
-
-        // ---- the runner -------------------------------------------------------
-        // Pose reads the RAW path curves (smooth by construction) so the jump
-        // apex and the slide floor land exactly; only the camera is low-passed.
-        let pyj = self.jump_y_at(d_now);
-        let slide = self.slide_s.max(self.slide_k_at(d_now) * 0.7);
-        let jump_k = (pyj / JUMP_APEX).clamp(0.0, 1.0);
-        let grounded = pyj <= 0.05;
-        let run = self.run_phase;
-        let bob = if grounded && slide < 0.3 { (run * 2.0).sin().abs() * 0.04 } else { 0.0 };
-        let pxr = self.lane_x_at(d_now);
-
-        // Shadow grounds the figure.
-        let sh_w = 0.36 * (1.0 - (pyj / 4.0).min(0.8));
-        draw_plane(vec3(pxr, 0.016, 0.0), vec2(sh_w, 0.3), None, Color::new(0.0, 0.0, 0.0, 0.34));
-        let beat = feat.beat.unwrap_or(0.0);
-        draw_runner(pxr, pyj + bob, self.lean_s, run, jump_k, slide, feat.treble, beat);
-
-        // Vignette over the composited 3D frame.
-        view::apply_screen_camera();
-        style::finish();
-        set_default_camera();
     }
 }

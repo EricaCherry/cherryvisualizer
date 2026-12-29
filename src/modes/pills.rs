@@ -9,7 +9,7 @@ use crate::analysis::N_BANDS;
 use crate::modes::{FrameCtx, Mode, Param};
 use crate::style::{self, amber, grade, hash01, ink, mix, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 struct Orb {
     x: f32,
@@ -29,7 +29,14 @@ pub struct Pills {
 
 impl Pills {
     pub fn new() -> Self {
-        let mut p = Pills { orbs: Vec::new(), focus_ang: 0.0, bloom: 0.0, n: 600, orbit: 1.0, bloom_amt: 1.0 };
+        let mut p = Pills {
+            orbs: Vec::new(),
+            focus_ang: 0.0,
+            bloom: 0.0,
+            n: 600,
+            orbit: 1.0,
+            bloom_amt: 1.0,
+        };
         p.build();
         p
     }
@@ -40,8 +47,14 @@ impl Pills {
             let x = AW * 0.5 + (hash01(i * 3) + hash01(i * 5) - 1.0) * 5.5;
             let y = AH * 0.5 + (hash01(i * 7) + hash01(i * 9) - 1.0) * 3.2;
             let depth = 0.4 + hash01(i * 11) * 0.6;
-            self.orbs.push(Orb { x, y, depth, band: (i as usize) % N_BANDS });
+            self.orbs.push(Orb {
+                x,
+                y,
+                depth,
+                band: (i as usize) % N_BANDS,
+            });
         }
+        self.orbs.sort_by(|a, b| a.depth.total_cmp(&b.depth));
     }
 }
 
@@ -84,9 +97,10 @@ impl Mode for Pills {
         self.focus_ang += ctx.dt * 0.6;
         self.bloom = (self.bloom - ctx.dt * 3.0).max(0.0);
         if let Some(s) = ctx.feat.beat
-            && s > 1.8 {
-                self.bloom = (s * 0.3).min(0.6) * self.bloom_amt;
-            }
+            && s > 1.8
+        {
+            self.bloom = (s * 0.3).min(0.6) * self.bloom_amt;
+        }
     }
 
     fn draw(&self, ctx: &FrameCtx) {
@@ -98,22 +112,37 @@ impl Mode for Pills {
         let fy = cy + self.focus_ang.sin() * orbit_r * 0.6;
         let focus_r = 2.0;
 
-        let mut hero = 0usize;
+        let mut hero = (cx, cy);
         let mut hb = 0.0f32;
-        for (i, o) in self.orbs.iter().enumerate() {
+        for o in &self.orbs {
+            let phase = self.focus_ang * self.orbit + o.depth * 4.;
+            let x = o.x + (phase + o.y).sin() * o.depth * 0.48;
+            let y = o.y + (phase + o.x).cos() * o.depth * 0.42;
             let e = feat.bands[o.band];
-            let d = ((o.x - fx).hypot(o.y - fy) / focus_r).min(1.0);
+            let d = ((x - fx).hypot(y - fy) / focus_r).min(1.0);
             let near = 1.0 - d;
             let bright = ((0.22 + e * 0.95 + near * 0.6 + self.bloom) * o.depth).min(1.5);
-            let c = grade((0.28 + e * 0.6 + near * 0.35).min(1.0));
-            v.circle(o.x, o.y, 0.24 * o.depth, with_alpha(mix(ink(), c, 0.6), 0.28 * bright));
-            v.circle(o.x, o.y, 0.12 * o.depth, with_alpha(c, (0.95 * bright).min(1.0)));
+            let c = grade((0.41 + e * 0.5 + near * 0.35).min(1.0));
+            let r = (0.048 + 0.063 * e + near * 0.07) * o.depth;
+            v.circle(x, y, r * 2.1, with_alpha(c, 0.15 * bright));
+            v.circle(x, y, r, with_alpha(mix(c, ink(), 0.42), 0.95));
+            v.circle(
+                x - r * 0.18,
+                y + r * 0.17,
+                r * 0.76,
+                with_alpha(c, bright.min(1.)),
+            );
+            v.circle(
+                x - r * 0.37,
+                y + r * 0.40,
+                r * 0.24,
+                with_alpha(style::spec(), bright.min(1.)),
+            );
             if bright > hb {
                 hb = bright;
-                hero = i;
+                hero = (x, y);
             }
         }
-        let h = &self.orbs[hero];
-        style::glow_core(&v, h.x, h.y, 0.12, amber());
+        style::glow_core(&v, hero.0, hero.1, 0.12, amber());
     }
 }

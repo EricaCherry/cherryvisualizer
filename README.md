@@ -2,103 +2,100 @@
 
 **A native, open-source music visualizer where the audio plays the game.**
 
-Open a song, pick a mode, watch the music play it. One double-clickable
-executable, written in Rust — no install, no server, no assets.
-
-![Desktop UI](docs/screenshots/ui-rust.png)
-
-| Waveform Breakout | Beat Surfer |
-|---|---|
-| ![Breakout](docs/screenshots/breakout-rust.png) | ![Beat Surfer](docs/screenshots/surfer-rust.png) |
-| Rail Shooter | Spectrum |
-| ![Rail Shooter](docs/screenshots/railshooter-rust.png) | ![Spectrum](docs/screenshots/spectrum-rust.png) |
+Open a track, pick a mode and watch the music play it. Cherry runs as one
+native Rust executable. All visuals and materials are generated at runtime.
 
 ## Get it
 
 **[Download the latest Windows build](https://github.com/EricaCherry/cherryvisualizer/releases/latest)**
-— a single `cherry-visualizer.exe`. Or build from source:
+and launch the Windows x64 executable. To build from source, run
 
 ```
-cargo run --release
+cargo run --release --locked
 ```
 
-Drop an audio file on the window (mp3 · wav · flac · ogg · m4a) or use
-**File → Open**. With no track loaded, a built-in demo groove plays. Video
-export additionally needs [ffmpeg](https://ffmpeg.org/) on your `PATH`.
+Cherry opens on a paused **Galaxy** preview. Press **Space** for the built-in
+demo or use **Open audio** to choose a track. You can also drop an MP3, WAV,
+FLAC, OGG or M4A onto the window. The waveform along the bottom is a seek
+control. Click anywhere on it or drag to a new position.
 
-**Shortcuts:** `Space` play/pause · `Tab` next mode · `←/→` seek · `↑/↓`
-volume · `R` restart · `F` fullscreen
+| Shortcut | Action |
+|---|---|
+| Ctrl + O | Open audio |
+| Space | Play or pause |
+| Tab | Next mode |
+| ← / → | Seek five seconds |
+| ↑ / ↓ | Adjust volume |
+| R | Restart |
+| F / Esc | Toggle fullscreen / exit fullscreen |
 
 ## The modes
 
-Tracks are **pre-analyzed at load** (a beat grid plus loudness/band curves), so
-modes can choreograph around beats that haven't played yet — the music *plays*
-the game, it doesn't just react. Every mode has live sliders in **Settings**.
+Cherry analyzes the track when you open it so games can prepare for upcoming
+beats. Every mode has live controls in **Settings**.
 
-**Game-likes**
+**Games**
 
-| | |
+| Mode | What you’ll see |
 |---|---|
-| **Waveform Breakout** | No player, no paddle sprite — the live waveform IS the paddle. Beats kick the amber ball; a song slowly demolishes the wall. |
+| **Breakout** | The waveform is the paddle. Beats kick the ball into a wall of glass bricks. Seeking starts a fresh serve. |
 | **Beat Surfer** | An audio-driven subway run. Bass hits park chrome trains in your lane (the dodge lands exactly on the beat), treble raises hurdles to jump, mids hang gantries to slide under, and coin arcs trace the runner's own future path. |
-| **Rail Shooter** | A StarFox-style rails flight. Lasers fire early by their exact travel time, so every strike lands on the beat and each volley reads as a musical phrase. |
+| **Rail Shooter** | Fly over a ringed planet in a banking interceptor. Each volley launches ahead of its target beat. |
 
 **Visualizers**
 
-| | |
+| Mode | What you’ll see |
 |---|---|
 | **Spectrum · Mirrored Bars · Polar Spectrum** | Log-band bars — straight, mirrored around a centre line, or wrapped into a rotating ring. |
 | **Oscilloscope · Wave Ring · Phase Scope** | The raw waveform — a phosphor sweep, a breathing radial clock, or a vectorscope orbit. |
 | **Spectrogram** | Scrolling time–frequency heat waterfall. |
-| **Starfield · Tunnel** | Beat-warped hyperspace stars; a demoscene ring tunnel. |
+| **Starfield · Tunnel** | Hyperspace stars and a twisting tunnel of illuminated rings. |
 | **Nebula · Galaxy · Lava Lamp · Glow Pills** | Particle bloom, spiral arms, metaballs, a lit orb cloud. |
 | **Vinyl** | A spinning record whose grooves trace the live waveform. |
-| **VU Meters** | Analog needles with real ~300 ms meter ballistics, red zones and peak lamps. |
+| **VU Meters** | Analog-style needles with adjustable response, red zones and peak lamps. |
 | **Terrain** | The spectrum extrudes a lit, flowing mountain range. |
 | **Clouds** | A nocturnal cloud deck — bass glows inside the storm, the biggest beats strike lightning. |
-| **Blob · Jellyfish** | Lit organic meshes: a breathing noise-rippled sphere; a swimming medusa whose stroke fires on the bass. |
+| **Blob · Jellyfish** | A rippling sphere and a swimming jellyfish that pulses with the bass. |
 
 ## The look
 
-One art direction across every mode: a near-black ground, color mapped to
-**energy, not index** (quiet sits in a cool body family, loud lights a single
-warm hero), echo trails from a feedback buffer, and a soft vignette. It's all
-**theme-driven**: the house *Dusk Encom* palette, 25 curated
-[Lospec](https://lospec.com/palette-list) palettes, and a live Custom theme —
-one switch re-skins every mode *and* its exports. The 3D modes are lit by a
-small custom PBR shader with procedurally-baked normal/roughness maps and a
-faked sky reflection for the chrome — zero image assets anywhere.
+The **Cherry Ice** theme pairs cyan highlights with a cherry-pink accent.
+Switch palettes above the scene or create your own in **Settings**. Themes
+apply to all 23 modes and their exports. The theme library includes
+[Lospec](https://lospec.com/palette-list) palettes.
 
-| Sunset | Ember |
-|---|---|
-| ![Sunset theme](docs/screenshots/theme-sunset.png) | ![Ember theme](docs/screenshots/theme-ember.png) |
+The games share metallic and roughness materials, procedural surfaces and
+reflections. Other modes use effects tailored to their subject, from the
+spiral dust lanes in Galaxy to the shifting clouds in a moonlit storm.
+Bloom and feedback trails are applied separately so glows stay controlled.
 
 ## Export to video
 
-The **Export** tab renders the current mode offscreen to a 16:9 MP4 with the
-audio muxed in — 720p/1080p/1440p at 30 or 60 fps, deterministic and
-frame-exact. Headless, for batch jobs and CI:
+Choose **Export** to render a 16:9 MP4 at 720p, 1080p or 1440p and 30 or
+60 fps. Stereo tracks retain both channels. Install [FFmpeg](https://ffmpeg.org/)
+on your `PATH` for video export. The command line also supports batch renders
+on a machine with a graphics context.
 
 ```
-cherry --export out.mp4 --file song.mp3 --mode surfer --res 1080 --fps 60
+cherry-visualizer --export out.mp4 --file song.mp3 --mode surfer --res 1080 --fps 60
 ```
 
 ## Under the hood
 
-A mode is one file implementing a small `Mode` trait; it reads one `FrameCtx`
-(PCM window, spectral features, the offline profile) and draws into a fixed
-16:9 world, which is how the exporter can re-render anything at any
-resolution. The analysis chain is a faithful port of audioMotion-analyzer's
-(8192-pt FFT, per-bin smoothing, dB-windowed log bands) with ReplayGain-style
-per-track calibration so quietly mastered files read like loud ones.
-Full details: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**. The 225-concept
-mode backlog: **[docs/MODES.md](docs/MODES.md)**.
+Playback follows the audio player's clock. Two Hann-windowed FFTs measure
+bass and upper frequencies at different time resolutions. The spectrum
+combines left and right channel power before converting it to decibels.
+The offline profile detects onsets and supplies the timing for the games.
+
+Read the [architecture guide](docs/ARCHITECTURE.md) or browse the
+[mode backlog](docs/MODES.md). The [archived screenshots](docs/screenshots/)
+show the interface before the v0.3.0 redesign.
 
 Stack: [macroquad](https://github.com/not-fl3/macroquad) ·
 [egui](https://github.com/emilk/egui) · [rapier2d](https://rapier.rs) ·
 [rodio](https://github.com/RustAudio/rodio) ·
 [realfft](https://github.com/HEnquist/realfft) · ffmpeg.
-Dev tools: `--shot`, `--export-frame`, `--bench` (see `cherry --help`).
+Dev tools: `--shot`, `--export-frame`, `--bench` (see `cherry-visualizer --help`).
 
 ## License
 

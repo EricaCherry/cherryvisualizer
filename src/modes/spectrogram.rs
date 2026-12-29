@@ -11,9 +11,9 @@ use macroquad::prelude::*;
 
 use crate::analysis::N_BANDS;
 use crate::modes::{FrameCtx, Mode, Param};
-use crate::style::{self, hash01};
+use crate::style;
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 pub struct Spectrogram {
     cols: std::collections::VecDeque<[f32; N_BANDS]>,
@@ -103,27 +103,75 @@ impl Mode for Spectrogram {
         }
     }
 
-    fn draw(&self, _ctx: &FrameCtx) {
+    fn draw(&self, ctx: &FrameCtx) {
         let v = View::fit_world(AW, AH);
 
-        let cw = AW / self.width as f32;
-        let rh = AH / N_BANDS as f32;
+        let cw = (AW - 1.58) / self.width as f32;
+        let rh = (AH - 1.48) / N_BANDS as f32;
         let n = self.cols.len();
-        let start_x = AW - n as f32 * cw; // right-aligned (newest at right)
+        let start_x = AW - 0.43 - n as f32 * cw; // right-aligned (newest at right)
         for (ci, col) in self.cols.iter().enumerate() {
             let x = start_x + ci as f32 * cw;
-            let jit = 0.98 + hash01(ci as i32 * 5 + 1) * 0.04;
+
             // The newest handful of columns are the live hero edge — a touch
             // hotter so the warm leading band reads.
             let live = if (n - ci) as f32 <= 4.0 { 1.06 } else { 1.0 };
             for b in 0..N_BANDS {
-                let val = col[b] * jit * live;
+                let val = col[b] * live;
                 if val < 0.06 {
                     continue; // below the presence floor — skip the draw call
                 }
-                let y_top = (b + 1) as f32 * rh;
+                let y_top = 0.84 + (b + 1) as f32 * rh;
                 v.rect(x, y_top, cw + 0.01, rh + 0.01, heat(val));
             }
         }
+
+        let top = (ctx.track.sr as f32 * 0.5).min(20000.);
+        let text = style::with_alpha(style::spec(), 0.78);
+        for hz in [
+            20., 50., 100., 200., 500., 1000., 2000., 5000., 10000., 20000.,
+        ] {
+            if hz > top {
+                continue;
+            }
+            let y = 0.84 + (hz / 20.0_f32).ln() / (top / 20.).ln() * rh * N_BANDS as f32;
+            let label = if hz < 1000. {
+                format!("{hz:.0}")
+            } else {
+                format!("{:.0}k", hz / 1000.)
+            };
+            v.label(0.63, y, &label, 0.22, text);
+            v.line(
+                1.15,
+                y,
+                AW - 0.43,
+                y,
+                1.,
+                style::with_alpha(style::spec(), 0.13),
+            );
+        }
+        for i in 0..=self.width / 60 {
+            let x = AW - 0.43 - i as f32 * 60. * cw;
+            v.line(
+                x,
+                0.84,
+                x,
+                AH - 0.64,
+                1.,
+                style::with_alpha(style::teal(), 0.25),
+            );
+            v.label(
+                x,
+                0.46,
+                &if i == 0 {
+                    "Now".to_owned()
+                } else {
+                    format!("-{i}s")
+                },
+                0.205,
+                text,
+            );
+        }
+        v.label(0.63, 8.54, "Hz", 0.19, text);
     }
 }

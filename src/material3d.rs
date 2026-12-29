@@ -1,23 +1,12 @@
-//! A small world-space PBR-lite material for the 3D modes (Beat Surfer ribbon,
-//! Rail Shooter corridor), with procedurally-baked normal + material maps.
-//!
-//! macroquad gives a custom material only two matrix uniforms — `Model`
-//! (identity for our direct draws) and `Projection` (the COMBINED view·proj from
-//! `Camera3D`) — so there is no view matrix and the camera is not at the origin
-//! of any usable space. Lighting is therefore done in WORLD space: meshes are
-//! already in world coords, we pass the world position + a real per-vertex world
-//! normal through varyings, and feed the camera/light as our own uniforms. The
-//! tangent frame for normal-mapping is reconstructed from the world normal + a
-//! world-up reference (no dFdx, which isn't guaranteed under `#version 100`).
-//!
-//! The baked maps are NEUTRAL grey and tinted in-shader by the per-vertex color
-//! (the theme grade), so a theme switch re-skins the lit surfaces for free and
-//! the maps never need rebaking. Cook-Torrance GGX specular + a fresnel rim and
-//! a beat-driven emissive make the surface throb with the music.
+//! World-space, metallic / roughness shading. Meshes and analytic impostors
+//! share a GGX BRDF. The fourth normal component is zero for a standard draw,
+//! positive for luminous strips, negative for the two game decks and illuminated facades.
+
+pub mod arcade;
 
 use std::cell::RefCell;
 
-use macroquad::miniquad::TextureWrap;
+use macroquad::miniquad::{MipmapFilterMode, TextureWrap};
 use macroquad::prelude::*;
 
 use crate::style::hash01;
@@ -28,7 +17,7 @@ attribute vec2 texcoord;
 attribute vec4 color0;
 attribute vec4 normal;
 varying highp vec3 wpos;
-varying highp vec3 wnrm;
+varying highp vec4 wnrm;
 varying highp vec2 uv;
 varying lowp vec4 tint;
 uniform mat4 Model;
@@ -36,17 +25,18 @@ uniform mat4 Projection;
 void main() {
     vec4 wp = Model * vec4(position, 1.0);
     wpos = wp.xyz;
-    wnrm = normal.xyz;
+    wnrm = normal;
     uv = texcoord;
     tint = color0 / 255.0;
     gl_Position = Projection * wp;
 }
 "#;
 
+const BRDF: &str = include_str!("material3d/brdf.glsl");
 const FRAG: &str = r#"#version 100
 precision highp float;
 varying highp vec3 wpos;
-varying highp vec3 wnrm;
+varying highp vec4 wnrm;
 varying highp vec2 uv;
 varying lowp vec4 tint;
 uniform sampler2D NormalTex;
@@ -59,62 +49,97 @@ uniform vec3 Horizon;
 uniform vec2 MetalRough;   // x = metallic scale, y = roughness scale
 uniform vec2 Tile;
 uniform float Pulse;        // bass/beat 0..1 -> rim + emissive throb
+// BRDF
+
+// Mirror the runway luminaires analytically in the wet deck. Intersect the
+// reflected view ray with the side light banks; spread the highlight over
+// the rough surface. Uses the same longitudinal coordinates as the geometry.
+vec3 deck(vec3 r, float dist, float rough) {
+    bool metro = wnrm.w > -1.5;
+    float side = r.x >= 0.0 ? 1.0 : -1.0;
+    float t = ((metro ? 4.1 : 4.6) - wpos.x * side) / max(abs(r.x), 0.0001);
+    float size = 0.13 + min(t, 20.0) * rough * 0.13;
+    float y = wpos.y + r.y * t;
+    float z = uv.y * 10.0 - r.z * t;
+    float period = metro ? 12.0 : 10.0;
+    float space = abs(mod(z + period * 0.5, period) - period * 0.5);
+    float strip = exp2(-abs(y - (metro ? 0.72 : 1.0)) / size);
+    float spots = exp2(-abs(y - (metro ? 3.3 : 3.4)) / size);
+    vec3 lit = mix(Ambient, LightColor, step(0.0, side));
+    return (0.08 + Pulse * 0.12) * exp2(-0.035 * dist) *
+        (lit * strip + (lit + 0.4) * spots * exp2(-space / size));
+}
+
+// Facade UVs count window cells. Keep distant floors from crawling by
+// widening the mullions' filter footprint with camera distance.
+float cellHash(vec2 p) {
+    vec3 v = fract(p.xyx * vec3(0.1031,0.1030,0.0973));
+    v += dot(v,v.yzx+33.33);
+    return fract((v.x+v.y)*v.z);
+}
+vec3 facade(float dist) {
+    vec2 st = fract(uv);
+    float seed = cellHash(floor(uv));
+    float level = -wnrm.w - 4.0;
+    vec2 edge = min(st,1.0-st);
+    float aa = 0.012 + 0.002 * dist;
+    float glass = smoothstep(0.06-aa,0.06+aa,edge.x) *
+                  smoothstep(0.15-aa,0.15+aa,edge.y);
+    float shade = 0.10 + 0.6*step(0.44,seed);
+    vec3 base = tint.rgb*(0.22+0.18*max(wnrm.x,0.0));
+    vec3 reflected = mix(Ambient,Horizon,0.54)*smoothstep(0.0,14.0,wpos.y)*0.24;
+    vec3 lamps = mix(Ambient,LightColor,step(0.80,seed));
+    float lit = smoothstep(0.42,0.55,seed)*shade*(0.30+0.7*level);
+    return base + glass*(reflected + lamps*lit*mix(0.43,0.9,st.y));
+}
+
 void main() {
-    vec2 tuv = uv * Tile;
-    vec3 N = normalize(wnrm);
-    // World-reference tangent frame (no precomputed tangents, no derivatives).
-    vec3 up = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
-    vec3 T = normalize(cross(up, N));
-    vec3 B = cross(N, T);
-    vec3 nt = texture2D(NormalTex, tuv).xyz * 2.0 - 1.0;
-    N = normalize(nt.x * T + nt.y * B + nt.z * N);
-
-    vec3 mtl = texture2D(MatTex, tuv).rgb;          // r = grey, g = rough, b = metal
-    vec3 albedo = tint.rgb * (0.45 + 0.55 * mtl.r);
-    float rough = clamp(mtl.g * MetalRough.y, 0.05, 1.0);
-    float metal = clamp(mtl.b * MetalRough.x, 0.0, 1.0);
-
-    vec3 V = normalize(CamPos - wpos);
-    vec3 L = normalize(-LightDir);
-    vec3 H = normalize(L + V);
-    float NdL = max(dot(N, L), 0.0);
-    float NdV = max(dot(N, V), 1e-3);
-    float NdH = max(dot(N, H), 0.0);
-    float a = rough * rough;
-    float a2 = a * a;
-    float dn = NdH * NdH * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159 * dn * dn + 1e-5);       // GGX NDF
-    float kg = (rough + 1.0);
-    kg = kg * kg / 8.0;
-    float G = (NdV / (NdV * (1.0 - kg) + kg)) * (NdL / (NdL * (1.0 - kg) + kg));
-    vec3 F0 = mix(vec3(0.04), albedo, metal);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
-    vec3 spec = (D * G) * F / (4.0 * NdV * NdL + 1e-3);
-    vec3 diff = (1.0 - metal) * albedo * (1.0 - F);
-    vec3 col = Ambient * albedo + (diff / 3.14159 + spec) * LightColor * NdL;
-
-    // Fresnel rim + beat emissive — the audio pulse.
-    float rim = pow(1.0 - NdV, 3.0);
-    col += LightColor * rim * (0.12 + 0.5 * Pulse);
-    col += albedo * Pulse * 0.16;
-
-    // Fake environment reflection for polished metals: a graded sky plus a hot
-    // sun streak sampled along the reflected ray. Scaled by metalness and
-    // polish (and fresnel), so matte surfaces — Rock, rough panels — see none
-    // of it, while chrome picks up a sky it can mirror.
-    vec3 R = reflect(-V, N);
-    float upness = clamp(R.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 env = mix(Ambient * 0.45, Horizon * 1.8 + LightColor * 0.10, smoothstep(0.30, 0.75, upness));
-    env += LightColor * pow(max(dot(R, L), 0.0), 26.0) * 1.3;
-    col += env * F * metal * (1.0 - rough * 0.8);
-
-    // Distance fog toward the horizon (matches the modes' hand-rolled fog).
     float dist = length(CamPos - wpos);
-    float fz = dist * 0.030;
-    float fog = clamp(1.0 - exp(-fz * fz), 0.0, 1.0);
-    col = mix(col, Horizon, fog);
-
-    gl_FragColor = vec4(col, tint.a);
+    float fog = 1.0 - exp2(-dist * dist * 0.00066);
+    if (wnrm.w < -3.5) {
+        gl_FragColor = vec4(mix(facade(dist),Horizon,fog),1.0);
+        return;
+    }
+    if (wnrm.w > 0.0) {
+        vec3 light = film(linearize(tint.rgb) * wnrm.w * (1.0 + Pulse * 0.5));
+        gl_FragColor = vec4(mix(light, Horizon, fog), tint.a);
+        return;
+    }
+    vec2 tuv = uv * Tile;
+    vec3 n = normalize(wnrm.xyz);
+    vec3 up = abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, -1.0);
+    vec3 T = normalize(cross(up, n));
+    vec3 B = cross(n, T);
+    vec3 nt = texture2D(NormalTex, tuv).xyz * 2.0 - 1.0;
+    vec3 map = texture2D(MatTex, tuv).rgb;
+    // Mipmap filtering shortens normals. Fold that variance into roughness
+    // to keep distant seams from sparkling during a fast camera move.
+    float variance = max(1.0 - dot(nt, nt), 0.0);
+    n = normalize(T * nt.x + B * nt.y + n * nt.z);
+    float rough = clamp(map.g * MetalRough.y + variance * 0.48, 0.16, 1.0);
+    float metal = clamp(map.b * MetalRough.x, 0.0, 1.0);
+    vec3 v = normalize(CamPos - wpos);
+    vec3 base = linearize(tint.rgb) * (0.55 + map.r * 0.55);
+    vec3 sky = Ambient + 0.12;
+    vec3 col = indirect(n, v, base, metal, rough, sky, LightColor);
+    col += LightColor * 2.5 * direct(n, v, normalize(-LightDir), base, metal, rough);
+    col += sky * 1.8 * direct(n, v, normalize(vec3(-0.65, 0.4, 0.6)), base, metal, rough);
+    col += base * Pulse * 0.12;
+    if (wnrm.w < 0.0) {
+        col = col * 0.42 + deck(reflect(-v, n), dist, rough);
+        // On the two deck meshes only, alpha encodes the hero's lateral
+        // position. Project contact darkening and engine spill onto the deck.
+        bool metro = wnrm.w > -1.5;
+        float x = wpos.x - (tint.a - 0.5) * 8.0;
+        vec2 p = vec2(x, wpos.z);
+        p *= metro ? vec2(2.4, 1.75) : vec2(0.73, 1.06);
+        col *= 1.0 - 0.89 * exp2(-dot(p,p)*2.1);
+        if (!metro) {
+            vec2 spot = vec2(abs(x)-0.54,wpos.z-1.22)*vec2(2.8,0.94);
+            col += Ambient*(0.09+0.13*Pulse)*exp2(-dot(spot,spot));
+        }
+    }
+    gl_FragColor = vec4(mix(film(col), Horizon, fog), wnrm.w < 0.0 ? 1.0 : tint.a);
 }
 "#;
 
@@ -147,7 +172,7 @@ pub struct LitParams {
 }
 
 struct Lit {
-    mat: Material,
+    mats: [Material; 4],
     panel: (Texture2D, Texture2D),
     ribbon: (Texture2D, Texture2D),
     rock: (Texture2D, Texture2D),
@@ -169,7 +194,11 @@ fn v3(c: Color) -> Vec3 {
 pub fn vnoise(fx: f32, fy: f32, freq: f32, seed: i32) -> f32 {
     let m = (freq as i32).max(1);
     let val = |ix: i32, iy: i32| {
-        hash01(ix.rem_euclid(m).wrapping_mul(73856093) ^ iy.rem_euclid(m).wrapping_mul(19349663) ^ seed)
+        hash01(
+            ix.rem_euclid(m).wrapping_mul(73856093)
+                ^ iy.rem_euclid(m).wrapping_mul(19349663)
+                ^ seed,
+        )
     };
     let (gx, gy) = (fx * freq, fy * freq);
     let (x0, y0) = (gx.floor() as i32, gy.floor() as i32);
@@ -193,12 +222,16 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
             let (fx, fy) = (x as f32 / n as f32, y as f32 / n as f32);
             h[y * n + x] = match kind {
                 Surface::Panel => {
-                    let cell = 32usize;
-                    let seam = if x % cell < 2 || y % cell < 2 { 0.0 } else { 1.0 };
-                    let grime = 0.55 * vnoise(fx, fy, 8.0, 7) + 0.3 * vnoise(fx, fy, 24.0, 11) + 0.15 * vnoise(fx, fy, 64.0, 19);
-                    let (rx, ry) = ((x % cell) as i32 - 6, (y % cell) as i32 - 6);
-                    let rivet = if rx * rx + ry * ry < 6 { 0.45 } else { 0.0 };
-                    (0.15 + 0.55 * seam * grime + rivet).clamp(0.0, 1.0)
+                    let row = x / 64;
+                    let seam = if x % 64 < 2 || (y + row * 32) % 128 < 2 {
+                        0.0
+                    } else {
+                        1.0
+                    };
+                    let grime = 0.55 * vnoise(fx, fy, 8.0, 7)
+                        + 0.3 * vnoise(fx, fy, 24.0, 11)
+                        + 0.15 * vnoise(fx, fy, 64.0, 19);
+                    (0.28 + 0.27 * seam * grime).clamp(0.0, 1.0)
                 }
                 Surface::Ribbon => {
                     // Brushed lengthwise grooves + a WHISPER of tooth — heavier
@@ -227,15 +260,16 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
 
     // Normal map: Sobel of the height field, encoded xyz -> RGB.
     let strength = match kind {
-        Surface::Panel => 2.6,
+        Surface::Panel => 0.36,
         Surface::Ribbon => 1.4,
         // Gentle: under a raking light a strong bump reads as static on the
         // flat plains, not as rock.
         Surface::Rock => 1.4,
         // Barely-there: chrome is judged by its reflections, not its bumps.
-        Surface::Chrome => 0.6,
+        Surface::Chrome => 0.27,
     };
-    let at = |x: i32, y: i32| h[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
+    let at =
+        |x: i32, y: i32| h[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
     let mut nbuf = vec![0u8; n * n * 4];
     let mut mbuf = vec![0u8; n * n * 4];
     for y in 0..n as i32 {
@@ -254,8 +288,7 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
             let hv = at(x, y);
             let (metal, rough) = match kind {
                 Surface::Panel => {
-                    let cell = 32i32;
-                    let seam = (x % cell) < 2 || (y % cell) < 2;
+                    let seam = x % 64 < 2 || (y + (x / 64) * 32) % 128 < 2;
                     let m = if seam { 0.85 } else { 0.18 + 0.3 * hv };
                     (m, (0.85 - 0.45 * m).clamp(0.1, 0.95))
                 }
@@ -267,7 +300,14 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
                 // panelling reads in the reflections.
                 Surface::Chrome => {
                     let join = (x % 64) < 2;
-                    (0.98, if join { 0.5 } else { (0.10 + 0.16 * hv).clamp(0.06, 0.4) })
+                    (
+                        0.98,
+                        if join {
+                            0.5
+                        } else {
+                            (0.10 + 0.16 * hv).clamp(0.06, 0.4)
+                        },
+                    )
                 }
             };
             let grey = match kind {
@@ -296,7 +336,17 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
         let gl = get_internal_gl();
         let ctx = gl.quad_context;
         for t in [&ntex, &mtex] {
-            ctx.texture_set_wrap(t.raw_miniquad_id(), TextureWrap::Repeat, TextureWrap::Repeat);
+            ctx.texture_set_wrap(
+                t.raw_miniquad_id(),
+                TextureWrap::Repeat,
+                TextureWrap::Repeat,
+            );
+            ctx.texture_generate_mipmaps(t.raw_miniquad_id());
+            ctx.texture_set_min_filter(
+                t.raw_miniquad_id(),
+                FilterMode::Linear,
+                MipmapFilterMode::Linear,
+            );
         }
     }
     (ntex, mtex)
@@ -304,32 +354,41 @@ fn bake(kind: Surface) -> (Texture2D, Texture2D) {
 
 impl Lit {
     fn load() -> Lit {
-        let mat = load_material(
-            ShaderSource::Glsl { vertex: VERT, fragment: FRAG },
-            MaterialParams {
-                pipeline_params: PipelineParams {
-                    // A custom material uses ITS OWN depth params (macroquad's are
-                    // bypassed), so replicate the 3D pipeline or it won't z-sort.
-                    depth_test: Comparison::LessOrEqual,
-                    depth_write: true,
-                    ..Default::default()
+        // macroquad snapshots uniforms for each draw but looks up texture
+        // bindings at flush. Keep one material per map pair so later chrome
+        // draws cannot change the queued floor / walls' maps.
+        let fragment = FRAG.replace("// BRDF", BRDF);
+        let mats = std::array::from_fn(|_| {
+            load_material(
+                ShaderSource::Glsl {
+                    vertex: VERT,
+                    fragment: &fragment,
                 },
-                uniforms: vec![
-                    UniformDesc::new("CamPos", UniformType::Float3),
-                    UniformDesc::new("LightDir", UniformType::Float3),
-                    UniformDesc::new("LightColor", UniformType::Float3),
-                    UniformDesc::new("Ambient", UniformType::Float3),
-                    UniformDesc::new("Horizon", UniformType::Float3),
-                    UniformDesc::new("MetalRough", UniformType::Float2),
-                    UniformDesc::new("Tile", UniformType::Float2),
-                    UniformDesc::new("Pulse", UniformType::Float1),
-                ],
-                textures: vec!["NormalTex".into(), "MatTex".into()],
-            },
-        )
-        .expect("PBR material failed to compile");
+                MaterialParams {
+                    pipeline_params: PipelineParams {
+                        // A custom material uses ITS OWN depth params (macroquad's are
+                        // bypassed), so replicate the 3D pipeline or it won't z-sort.
+                        depth_test: Comparison::LessOrEqual,
+                        depth_write: true,
+                        ..Default::default()
+                    },
+                    uniforms: vec![
+                        UniformDesc::new("CamPos", UniformType::Float3),
+                        UniformDesc::new("LightDir", UniformType::Float3),
+                        UniformDesc::new("LightColor", UniformType::Float3),
+                        UniformDesc::new("Ambient", UniformType::Float3),
+                        UniformDesc::new("Horizon", UniformType::Float3),
+                        UniformDesc::new("MetalRough", UniformType::Float2),
+                        UniformDesc::new("Tile", UniformType::Float2),
+                        UniformDesc::new("Pulse", UniformType::Float1),
+                    ],
+                    textures: vec!["NormalTex".into(), "MatTex".into()],
+                },
+            )
+            .expect("PBR material failed to compile")
+        });
         Lit {
-            mat,
+            mats,
             panel: bake(Surface::Panel),
             ribbon: bake(Surface::Ribbon),
             rock: bake(Surface::Rock),
@@ -353,17 +412,18 @@ pub fn bind(surface: Surface, p: &LitParams) {
             Surface::Rock => &lit.rock,
             Surface::Chrome => &lit.chrome,
         };
-        gl_use_material(&lit.mat);
-        lit.mat.set_texture("NormalTex", ntex.clone());
-        lit.mat.set_texture("MatTex", mtex.clone());
-        lit.mat.set_uniform("CamPos", p.cam);
-        lit.mat.set_uniform("LightDir", p.light_dir.normalize_or_zero());
-        lit.mat.set_uniform("LightColor", p.light_color);
-        lit.mat.set_uniform("Ambient", p.ambient);
-        lit.mat.set_uniform("Horizon", v3(p.horizon));
-        lit.mat.set_uniform("MetalRough", vec2(p.metal, p.rough));
-        lit.mat.set_uniform("Tile", p.tile);
-        lit.mat.set_uniform("Pulse", p.pulse.clamp(0.0, 1.5));
+        let mat = &lit.mats[surface as usize];
+        gl_use_material(mat);
+        mat.set_texture("NormalTex", ntex.clone());
+        mat.set_texture("MatTex", mtex.clone());
+        mat.set_uniform("CamPos", p.cam);
+        mat.set_uniform("LightDir", p.light_dir.normalize_or_zero());
+        mat.set_uniform("LightColor", p.light_color);
+        mat.set_uniform("Ambient", p.ambient);
+        mat.set_uniform("Horizon", v3(p.horizon));
+        mat.set_uniform("MetalRough", vec2(p.metal, p.rough));
+        mat.set_uniform("Tile", p.tile);
+        mat.set_uniform("Pulse", p.pulse.clamp(0.0, 1.5));
     });
 }
 
@@ -380,7 +440,8 @@ pub fn accumulate_normals(verts: &mut [Vertex], idx: &[u16]) {
     let mut i = 0;
     while i + 2 < idx.len() {
         let (a, b, c) = (idx[i] as usize, idx[i + 1] as usize, idx[i + 2] as usize);
-        let f = (verts[b].position - verts[a].position).cross(verts[c].position - verts[a].position);
+        let f =
+            (verts[b].position - verts[a].position).cross(verts[c].position - verts[a].position);
         nrm[a] += f;
         nrm[b] += f;
         nrm[c] += f;

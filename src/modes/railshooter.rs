@@ -1,32 +1,17 @@
-//! Rail Shooter — a StarFox-style trench run the music flies.
-//!
-//! Nobody holds the stick: the offline beat grid is both pilot and fire
-//! control. Like Beat Surfer, the loudness curve is integrated into a
-//! cumulative-distance LUT so every event lives in metres and lands
-//! frame-exact: each typed course event streams in a WAVE of fighters whose
-//! shared kill moment IS the beat — the ship's lasers are fired EARLY by the
-//! bolt's exact travel time, so the tracer strikes as the beat drops and the
-//! whole volley reads as a musical phrase. Checkpoint rings sit exactly on
-//! the ship's own future path, and the strongest double-hits snap a barrel
-//! roll.
-//!
-//! The camera stays LEVEL and travels through the world: the ship is a chrome
-//! mesh built in its own rolled frame, so a barrel roll spins the *ship* under
-//! a steady horizon (the old build rotated the camera's up vector — the whole
-//! environment appeared to spin, which is exactly wrong). The trench gets the
-//! Beat Surfer treatment: a wet-chrome floor and greeble panel walls whose
-//! UVs stream with distance, overhead arches ticking past, and the PBR
-//! material's sky reflection putting a hot sun streak on every polished
-//! surface.
+//! Rail Shooter. Every wave shares a hit time from the offline profile.
+//! Flight, projectile paths and debris are functions of song time. In
+//! particular, seeking does not have to replay any earlier explosion.
 
 use macroquad::prelude::*;
 
-use crate::material3d;
+use crate::material3d::arcade::{Batch, Scene, World, sky};
+use crate::modes::course;
 use crate::modes::course::{Ev, Kind, build_course};
 use crate::modes::{Category, FrameCtx, Mode, Param};
-use crate::style::{self, amber, amber_glow, hash01, ink, mix, slate, spec, teal, teal_deep, with_alpha};
+use crate::style::{amber, amber_glow, hash01, mix, slate, spec, teal, teal_deep, with_alpha};
 use crate::track::Track;
 use crate::view;
+use std::f32::consts::TAU;
 
 // ---- world tuning -----------------------------------------------------------
 const BASE_SPEED: f32 = 22.0; // m/s at average loudness
@@ -37,7 +22,6 @@ const LEAD: f32 = 0.36; // laser flight time: fire this early, strike on the bea
 const KILL_AHEAD: f32 = 12.0; // enemies hold this far in front of the ship
 const ROLL_DUR: f32 = 0.72;
 const COURSE_GAP: f32 = 14.0; // min event spacing (m)
-const HORIZON: Color = Color::new(0.10, 0.095, 0.12, 1.0);
 
 struct Enemy {
     d: f32,
@@ -46,15 +30,6 @@ struct Enemy {
     hit_t: f32,
     boss: bool,
     seed: i32,
-}
-
-struct Shot {
-    fire_t: f32,
-    hit_t: f32,
-    tx: f32,
-    ty: f32,
-    td: f32,
-    twin: bool,
     power: f32,
 }
 
@@ -73,45 +48,18 @@ struct Rock {
     seed: i32,
 }
 
-struct Burst {
-    d: f32,
-    x: f32,
-    y: f32,
-    vx: f32,
-    vy: f32,
-    vz: f32,
-    life: f32,
-    hot: f32,
-}
-
-struct Shell {
-    d: f32,
-    x: f32,
-    y: f32,
-    age: f32,
-}
-
 pub struct RailShooter {
     hop_dt: f32,
     dist: Vec<f32>,
     course: Vec<Ev>,
     enemies: Vec<Enemy>,
-    shots: Vec<Shot>,
     rings: Vec<Ring>,
     rolls: Vec<f32>, // barrel-roll start times
     rocks: Vec<Rock>,
-    bursts: Vec<Burst>,
-    shells: Vec<Shell>,
-    prev_dead: usize,
-    flash: f32,
     t_last: f32,
     // ---- smoothed followers (update writes, draw reads) ----
-    px_s: f32,
-    py_s: f32,
     cx_s: f32,
     cy_s: f32,
-    bank_s: f32,
-    pitch_s: f32,
     fov_s: f32,
     kick: f32,
     kick_s: f32,
@@ -129,21 +77,12 @@ impl RailShooter {
             dist: vec![0.0],
             course: Vec::new(),
             enemies: Vec::new(),
-            shots: Vec::new(),
             rings: Vec::new(),
             rolls: Vec::new(),
             rocks: Vec::new(),
-            bursts: Vec::new(),
-            shells: Vec::new(),
-            prev_dead: 0,
-            flash: 0.0,
             t_last: 0.0,
-            px_s: 0.0,
-            py_s: 1.15,
             cx_s: 0.0,
-            cy_s: 1.15,
-            bank_s: 0.0,
-            pitch_s: 0.0,
+            cy_s: Self::ship_y(0.0),
             fov_s: 62.0,
             kick: 0.0,
             kick_s: 0.0,
@@ -155,22 +94,16 @@ impl RailShooter {
     }
 
     fn dist_at(&self, t: f32) -> f32 {
-        if self.dist.len() < 2 {
-            return BASE_SPEED * t;
-        }
-        let f = (t / self.hop_dt).max(0.0);
-        let i = (f as usize).min(self.dist.len() - 2);
-        let frac = (f - i as f32).min(1.0);
-        self.dist[i] * (1.0 - frac) + self.dist[i + 1] * frac
+        course::at(&self.dist, self.hop_dt, t)
     }
 
     /// The ship's flight path — pure functions of time, so the offline
     /// choreography (formations, rings) can be laid exactly on it.
     fn ship_x(t: f32) -> f32 {
-        (t * 0.45).sin() * 1.5 + (t * 0.27).sin() * 0.7
+        (t * 0.64).sin() * 1.25 + (t * 0.27).sin() * 0.61
     }
     fn ship_y(t: f32) -> f32 {
-        1.15 + (t * 0.33).sin() * 0.5 + (t * 0.19).sin() * 0.22
+        2.16 + (t * 0.54).sin() * 0.29 + (t * 0.19).sin() * 0.11
     }
 
     /// The active barrel-roll angle at time `t` (0 when not rolling). Applied
@@ -193,61 +126,63 @@ impl RailShooter {
     }
 
     /// Each course event -> a fighter wave + its beat-timed volley; rings on
-    /// the open events, rolls on the strongest doubles. Rebuilt live when the
+    /// the open events, rolls on the strongest beats. Rebuilt live when the
     /// density knob moves (the course itself is fixed per track).
     fn build_waves(&mut self) {
         self.enemies.clear();
-        self.shots.clear();
         self.rings.clear();
         self.rolls.clear();
         let mut last_roll = -10.0f32;
         for (ei, e) in self.course.iter().enumerate() {
-            let power = {
-                // loudness at the hit, straight from the dist LUT's source
-                let f = (e.t / self.hop_dt) as usize;
-                let _ = f;
-                0.0f32 // replaced below (profile not stored); use strength proxy
-            };
-            let _ = power;
             let power = ((e.strength - 1.3) / 2.7).clamp(0.0, 1.0);
-            let twin = power > 0.35;
             let dd = e.d + KILL_AHEAD;
             // Formations are centred near the ship's own future position, so
             // the action happens in front of the lens, not at a fixed origin.
-            let fx = Self::ship_x(e.t) * 0.55;
-            let fy = Self::ship_y(e.t) * 0.4 + 1.0;
+            let fx = Self::ship_x(e.t) * 0.39;
+            let fy = Self::ship_y(e.t) * 0.4 + 0.69;
             let n = if e.kind == Kind::Pit {
                 0
             } else {
-                ((1.0 + (e.strength - 1.5) * 1.3) * self.p_density).round().clamp(1.0, 5.0) as i32
+                ((1.0 + (e.strength - 1.5) * 1.3) * self.p_density)
+                    .round()
+                    .clamp(1.0, 5.0) as i32
             };
             for k in 0..n {
                 let (ox, oy) = formation(e.kind, k, n);
                 let x = (fx + ox).clamp(-(ROAD_HALF - 0.7), ROAD_HALF - 0.7);
                 let y = (fy + oy).clamp(0.4, WALL_H - 0.7);
-                self.enemies.push(Enemy { d: dd, x, y, hit_t: e.t, boss: e.double.is_some(), seed: ei as i32 * 7 + k });
-                self.shots.push(Shot { fire_t: e.t - LEAD, hit_t: e.t, tx: x, ty: y, td: dd, twin, power });
+                self.enemies.push(Enemy {
+                    d: dd,
+                    x,
+                    y,
+                    hit_t: e.t,
+                    boss: e.accent,
+                    seed: ei as i32 * 7 + k,
+                    power,
+                });
             }
             // Rings sit exactly on the flight path at their distance, so the
             // ship threads them for free.
             if matches!(e.kind, Kind::Loop | Kind::Pit) || ei % 4 == 3 {
-                self.rings.push(Ring { d: e.d, x: Self::ship_x(e.t), y: Self::ship_y(e.t) + 0.35, gold: e.double.is_some() });
+                self.rings.push(Ring {
+                    d: e.d,
+                    x: Self::ship_x(e.t),
+                    y: Self::ship_y(e.t),
+                    gold: e.accent,
+                });
             }
-            if e.double.is_some() && e.t - last_roll > 2.5 {
+            if e.accent && e.t - last_roll > 2.5 {
                 self.rolls.push(e.t);
                 last_roll = e.t;
             }
         }
-        // Skip death-bursts for anything already in the past (density rebuild).
-        self.prev_dead = self.enemies.partition_point(|en| en.hit_t <= self.t_last);
     }
-}
 
-/// Distance fog toward the deep-space horizon (exp-squared, soft).
-fn fog(c: Color, dist: f32) -> Color {
-    let x = dist.max(0.0) * 0.026;
-    let f = (1.0 - (-x * x).exp()).clamp(0.0, 1.0);
-    mix(c, HORIZON, f)
+    fn attitude(&self, t: f32) -> Quat {
+        let bank = ((Self::ship_x(t + 0.12) - Self::ship_x(t - 0.12)) * -1.9).clamp(-0.72, 0.72);
+        let pitch = (Self::ship_y(t + 0.12) - Self::ship_y(t - 0.12)) * 1.5;
+        Quat::from_rotation_x(pitch) * Quat::from_rotation_z(bank + self.roll_angle(t))
+    }
 }
 
 /// Enemy slot (x, y) offsets within a wave of `n`, by event kind — each volley
@@ -265,28 +200,366 @@ fn formation(kind: Kind, k: i32, n: i32) -> (f32, f32) {
     }
 }
 
-/// An enemy fighter: a dart-nosed fuselage with swept wings, banked toward its
-/// slot so a formation reads as a squadron, not a row of crates.
-fn draw_wedge(center: Vec3, s: f32, bank: f32, body: Color, wing: Color) {
-    let d = -center.z;
-    let (sb, cb) = bank.sin_cos();
-    let right = vec3(cb, sb, 0.0);
-    let up = vec3(-sb, cb, 0.0);
-    let fwd = vec3(0.0, 0.0, 1.0);
-    let part = |c_l: Vec3, size: Vec3, col: Color| {
-        let e1 = right * size.x;
-        let e2 = up * size.y;
-        let e3 = fwd * size.z;
-        let wc = center + right * c_l.x + up * c_l.y + fwd * c_l.z;
-        draw_affine_parallelepiped(wc - e1 * 0.5 - e2 * 0.5 - e3 * 0.5, e1, e2, e3, None, fog(col, d));
-    };
-    part(vec3(0.0, 0.0, 0.0), vec3(0.22 * s, 0.18 * s, 1.05 * s), body); // fuselage
-    part(vec3(0.0, 0.0, 0.62 * s), vec3(0.10 * s, 0.09 * s, 0.5 * s), mix(body, ink(), 0.3)); // nose
-    for side in [-1.0f32, 1.0] {
-        part(vec3(side * 0.55 * s, 0.0, -0.18 * s), vec3(0.9 * s, 0.05 * s, 0.38 * s), wing);
+/// A swept wing panel or fin, with actual leading/trailing edges and
+/// a closed underside. The top normal points toward the supplied axis.
+fn wing(m: &mut Batch, p: [Vec3; 4], axis: Vec3, width: f32, paint: Color) {
+    let mut n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+    if n.dot(axis) < 0. {
+        n = -n;
     }
-    // engine dot
-    part(vec3(0.0, 0.0, -0.58 * s), vec3(0.10 * s, 0.10 * s, 0.06 * s), mix(amber(), spec(), 0.3));
+    let a = p.map(|q| q + n * width);
+    let b = p.map(|q| q - n * width);
+    let uv = Rect::new(0., 0., 0.42, 0.29);
+    m.face(a, n, paint, uv, 0.);
+    m.face(b, -n, paint, uv, 0.);
+    let center = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+    for i in 0..4 {
+        let k = (i + 1) % 4;
+        let mut normal = (p[k] - p[i]).cross(n).normalize();
+        if normal.dot(p[i] - center) < 0. {
+            normal = -normal;
+        }
+        m.face([a[i], a[k], b[k], b[i]], normal, paint, uv, 0.);
+    }
+}
+
+const HARDPOINT: Vec3 = Vec3::new(1.26, 0.123, 0.1);
+
+/// Forward is -Z. Every part lives in one orthonormal frame, including
+/// the emitter sockets sampled separately at each volley's launch time.
+fn interceptor(m: &mut Scene, ship: Vec3, q: Quat, ctx: &FrameCtx) {
+    let at = |x, y, z| ship + q * vec3(x, y, z);
+    let basis = [q * Vec3::X, q * Vec3::Y, q * Vec3::Z];
+    let pearl = mix(mix(spec(), teal(), 0.15), slate(), 0.29);
+    let steel = mix(slate(), teal_deep(), 0.66);
+    let stripe = mix(amber(), slate(), 0.18);
+    let power = ctx.feat.bass;
+    let core = mix(teal(), spec(), 0.47 + 0.25 * power);
+    m.enamel.loft(
+        ship,
+        basis,
+        &[
+            (-1.86, 0., 0.),
+            (-1.50, 0.13, 0.095),
+            (-0.66, 0.26, 0.17),
+            (0.04, 0.42, 0.241),
+            (0.66, 0.354, 0.20),
+            (0.98, 0.18, 0.085),
+            (1., 0., 0.),
+        ],
+        12,
+        pearl,
+    );
+    m.alloy.loft(
+        at(0., 0.137, 0.),
+        basis,
+        &[
+            (-1.14, 0., 0.),
+            (-0.69, 0.148, 0.106),
+            (-0.07, 0.2, 0.212),
+            (0.29, 0.17, 0.192),
+            (0.66, 0., 0.),
+        ],
+        16,
+        mix(teal(), slate(), 0.81),
+    );
+    m.alloy.loft(
+        at(0., -0.01, 0.),
+        basis,
+        &[(0.82, 0.29, 0.177), (0.961, 0.232, 0.146), (1.057, 0., 0.)],
+        12,
+        steel,
+    );
+    m.enamel.beam(
+        at(-0.144, 0.029, 1.025),
+        at(0.144, 0.029, 1.025),
+        0.042,
+        amber(),
+        1.84,
+    );
+    for side in [-1., 1.] {
+        let p = |x: f32, y, z| at(side * x, y, z);
+        wing(
+            &mut m.enamel,
+            [
+                p(0.18, 0., -0.96),
+                p(1.54, 0.16, 0.44),
+                p(1.58, 0.19, 0.91),
+                p(0.26, 0., 0.59),
+            ],
+            basis[1],
+            0.054,
+            pearl,
+        );
+        wing(
+            &mut m.alloy,
+            [
+                p(0.25, 0.075, -0.46),
+                p(1.08, 0.184, 0.327),
+                p(1.11, 0.19, 0.547),
+                p(0.31, 0.087, 0.33),
+            ],
+            basis[1],
+            0.016,
+            steel,
+        );
+        wing(
+            &mut m.enamel,
+            [
+                p(1.263, 0.207, 0.175),
+                p(1.56, 0.246, 0.457),
+                p(1.58, 0.269, 0.92),
+                p(1.263, 0.23, 0.85),
+            ],
+            basis[1],
+            0.025,
+            stripe,
+        );
+        wing(
+            &mut m.alloy,
+            [
+                p(0.32, 0.08, 0.1),
+                p(0.625, 0.69, 0.694),
+                p(0.654, 0.76, 1.),
+                p(0.338, 0.107, 0.79),
+            ],
+            basis[0] * side,
+            0.041,
+            steel,
+        );
+        m.enamel.beam(
+            p(0.625, 0.69, 0.694),
+            p(0.654, 0.76, 1.),
+            0.049,
+            stripe,
+            1.21,
+        );
+        m.enamel.beam(
+            p(0.321, 0.053, 0.58),
+            p(1.533, 0.22, 0.913),
+            0.036,
+            teal(),
+            1.68,
+        );
+        m.enamel.beam(
+            p(1.58, 0.247, 0.875),
+            p(1.58, 0.271, 0.94),
+            0.067,
+            amber_glow(),
+            2.1,
+        );
+        let socket = p(HARDPOINT.x, HARDPOINT.y, HARDPOINT.z);
+        m.alloy.loft(
+            socket,
+            basis,
+            &[
+                (-0.16, 0., 0.),
+                (-0.06, 0.045, 0.045),
+                (0.63, 0.077, 0.085),
+                (0.71, 0., 0.),
+            ],
+            8,
+            steel,
+        );
+        let nacelle = p(0.545, 0., 0.);
+        m.alloy.loft(
+            nacelle,
+            basis,
+            &[
+                (-0.63, 0., 0.),
+                (-0.38, 0.111, 0.114),
+                (0.01, 0.178, 0.181),
+                (0.72, 0.185, 0.187),
+                (0.94, 0.144, 0.144),
+                (0.96, 0., 0.),
+            ],
+            14,
+            steel,
+        );
+        m.enamel.loft(
+            nacelle,
+            basis,
+            &[(0.32, 0.19, 0.19), (0.52, 0.19, 0.19)],
+            14,
+            stripe,
+        );
+        // Layered ceramic nozzle, blue ion core and luminous thrust plume.
+        let length = 0.28 + power * 0.4 + 0.07 * (ctx.time * 43. + side).sin();
+        m.enamel.loft(
+            nacelle,
+            basis,
+            &[
+                (0.937, 0.134, 0.134),
+                (1.04, 0.115, 0.115),
+                (1.01 + length, 0., 0.),
+            ],
+            14,
+            teal(),
+        );
+        m.enamel.loft(
+            nacelle,
+            basis,
+            &[
+                (1.03, 0.097, 0.097),
+                (1.20, 0.089, 0.089),
+                (1.37 + length, 0., 0.),
+            ],
+            12,
+            core,
+        );
+        m.enamel.beam(
+            p(0.545, 0., 1.15),
+            p(0.545, 0., 1.19 + length),
+            0.041,
+            core,
+            2.1,
+        );
+    }
+}
+
+fn drone(m: &mut Scene, center: Vec3, e: &Enemy, t: f32) {
+    let bank = -0.14 * e.x + (hash01(e.seed) - 0.5) * 0.5 + 0.11 * (3. * t + e.seed as f32).sin();
+    let q = Quat::from_rotation_z(bank);
+    let size = if e.boss { 1.08 } else { 0.83 };
+    let p = |x, y, z| center + q * vec3(x, y, z) * size;
+    let hot = (1. - (e.hit_t - t) / 0.32).max(0.);
+    let body = mix(amber(), amber_glow(), hot);
+    m.alloy.oval(
+        center,
+        vec3(0.24, 0.203, 0.26) * size,
+        mix(slate(), amber(), 0.36),
+    );
+    for s in [-1., 1.] {
+        wing(
+            &mut m.enamel,
+            [
+                p(s * 0.1, 0.092, 0.14),
+                p(s * 0.48, 0.38, -0.28),
+                p(s * 0.59, 0.085, -0.04),
+                p(s * 0.08, -0.13, 0.11),
+            ],
+            q * Vec3::Z,
+            0.041,
+            body,
+        );
+        m.enamel.beam(
+            p(s * 0.21, -0.058, 0.12),
+            p(s * 0.344, -0.31, 0.24),
+            0.069,
+            body,
+            0.,
+        );
+    }
+    m.enamel.beam(
+        p(-0.152, 0., 0.235),
+        p(0.152, 0., 0.235),
+        0.081,
+        mix(amber_glow(), spec(), hot),
+        2.4,
+    );
+}
+
+fn trench(m: &mut Scene, d: f32, ctx: &FrameCtx, ship_x: f32) {
+    m.deck(World::Orbit, ROAD_HALF, d, FAR, ship_x);
+    let p = &mut m.panels;
+    let hull = mix(teal_deep(), slate(), 0.71);
+    let steel = mix(teal_deep(), spec(), 0.16);
+    let far = FAR;
+    for s in [-1., 1.] {
+        let x = ROAD_HALF * s;
+        p.face(
+            [
+                vec3(x, 0., 5.),
+                vec3(x, WALL_H, 5.),
+                vec3(x, WALL_H, -far),
+                vec3(x, 0., -far),
+            ],
+            -Vec3::X * s,
+            hull,
+            Rect::new(0., (d - 5.) / 9., 0.63, (far + 5.) / 9.),
+            0.,
+        );
+        p.beam(
+            vec3(x, 1., 5.),
+            vec3(x, 1., -far),
+            0.091,
+            if s < 0. { teal() } else { amber_glow() },
+            1.27 + ctx.feat.mid,
+        );
+        p.beam(vec3(x, 4.34, 5.), vec3(x, 4.34, -far), 0.31, steel, 0.);
+        p.beam(
+            vec3(s * 2.89, 0.01, 5.),
+            vec3(s * 2.89, 0.01, -far),
+            0.05,
+            teal(),
+            0.43 + ctx.feat.treble,
+        );
+        for i in -1..11 {
+            let k = (d / 10.).floor() as i32 + i;
+            let z = d - k as f32 * 10.;
+            if !(-FAR..=11.).contains(&z) {
+                continue;
+            }
+            let a = vec3(x - s * 0.28, 0., z);
+            let b = vec3(x - s * 0.28, 3.75, z - 0.67);
+            p.beam(a, b, 0.41, steel, 0.);
+            p.beam(b, b + vec3(s * 0.58, 0.84, 0.), 0.41, steel, 0.);
+            p.beam(
+                b - Vec3::X * s * 0.206,
+                b - vec3(s * 0.206, 0.81, -0.125),
+                0.098,
+                teal(),
+                1.82,
+            );
+            p.beam(
+                vec3(x - s * 0.41, 0.14, z),
+                vec3(s * 3.66, 0.034, z),
+                0.18,
+                steel,
+                0.,
+            );
+            // Recessed thermal exchangers between ribs.
+            p.block(vec3(x, 2.21, z - 4.7), vec3(0.44, 1.48, 5.8), slate());
+            for j in 0..11 {
+                let pos = vec3(x - s * 0.25, 1.69, z - 2.46 - 0.44 * j as f32);
+                let active =
+                    ctx.feat.bands[(k * 13 + j * 5).unsigned_abs() as usize % ctx.feat.bands.len()];
+                p.beam(pos, pos + vec3(0., 1.03, -0.4), 0.128, hull, 0.);
+                p.beam(
+                    pos - Vec3::X * s * 0.084,
+                    pos + vec3(-s * 0.084, 0.81, -0.314) * active,
+                    0.04,
+                    teal(),
+                    0.38 + 0.52 * active,
+                );
+            }
+            if k.rem_euclid(3) == 0 {
+                let post = vec3(s * 4.48, WALL_H, z);
+                let tip = vec3(s * 2.64, 6.68, z);
+                p.beam(post, tip, 0.53, hull, 0.);
+                p.beam(tip, vec3(0., 6.68, z), 0.53, hull, 0.);
+                p.beam(
+                    tip - Vec3::Y * 0.28,
+                    vec3(s * 0.24, 6.4, z),
+                    0.083,
+                    teal(),
+                    1.1,
+                );
+            }
+        }
+    }
+    for i in 0..26 {
+        let z = d.rem_euclid(4.) - i as f32 * 4.;
+        for side in [-1., 1.] {
+            p.beam(
+                vec3(0., 0., z),
+                vec3(side * 0.39, 0., z + 0.46),
+                0.047,
+                teal(),
+                0.27,
+            );
+        }
+    }
 }
 
 impl Mode for RailShooter {
@@ -295,7 +568,7 @@ impl Mode for RailShooter {
     }
 
     fn about(&self) -> &'static str {
-        "A StarFox-style trench run the music flies: lasers lead the beat, waves burst on it."
+        "Fly a ringed planet’s defense trench. Lasers lead each beat and strike on the downbeat."
     }
 
     fn category(&self) -> Category {
@@ -335,16 +608,7 @@ impl Mode for RailShooter {
         self.hop_dt = p.hop_dt;
 
         // World speed follows loudness; integrate into cumulative distance.
-        self.dist.clear();
-        self.dist.push(0.0);
-        let mut d = 0.0f32;
-        for h in 0..p.rms.len() {
-            let speed = BASE_SPEED * (0.6 + 0.9 * p.loudness_at(h as f32 * p.hop_dt));
-            d += speed * p.hop_dt;
-            self.dist.push(d);
-        }
-
-        // The song designs the run (same typed generator as ever, kept shared).
+        self.dist = course::distances(p, BASE_SPEED);
         self.course = build_course(p, &self.dist, track.duration(), COURSE_GAP);
         self.t_last = 0.0;
         self.build_waves();
@@ -361,7 +625,7 @@ impl Mode for RailShooter {
             let hi = h as i32;
             let side = if hash01(hi) < 0.5 { -1.0 } else { 1.0 };
             self.rocks.push(Rock {
-                d: self.dist_at(t) + hash01(hi * 3) * 6.0,
+                d: self.dist_at(t) + hash01(hi * 3) * 3.0,
                 x: side * (ROAD_HALF + 2.5 + hash01(hi * 5) * 7.0),
                 y: WALL_H + 0.8 + hash01(hi * 7) * 5.0,
                 r: 0.5 + hash01(hi * 11) * 1.2,
@@ -369,16 +633,8 @@ impl Mode for RailShooter {
             });
         }
 
-        self.bursts.clear();
-        self.shells.clear();
-        self.prev_dead = 0;
-        self.flash = 0.0;
-        self.px_s = Self::ship_x(0.0);
-        self.py_s = Self::ship_y(0.0);
-        self.cx_s = self.px_s;
-        self.cy_s = self.py_s;
-        self.bank_s = 0.0;
-        self.pitch_s = 0.0;
+        self.cx_s = Self::ship_x(0.);
+        self.cy_s = Self::ship_y(0.);
         self.fov_s = 62.0;
         self.kick = 0.0;
         self.kick_s = 0.0;
@@ -387,9 +643,13 @@ impl Mode for RailShooter {
     fn update(&mut self, ctx: &FrameCtx) {
         let dt = ctx.dt;
         let t = ctx.time;
+        if t < self.t_last || t - self.t_last > dt + 0.15 {
+            self.cx_s = Self::ship_x(t);
+            self.cy_s = Self::ship_y(t);
+            self.kick = 0.;
+            self.kick_s = 0.;
+        }
         self.t_last = t;
-        self.flash = (self.flash - dt * 2.5).max(0.0);
-
         // Beats nudge the camera through a fast envelope + low-passed follower.
         self.kick = (self.kick - dt * 4.0).max(0.0);
         if let Some(s) = ctx.feat.beat {
@@ -397,426 +657,250 @@ impl Mode for RailShooter {
         }
         self.kick_s += (self.kick - self.kick_s) * (1.0 - (-dt * 12.0).exp());
 
-        // Ship follows its path snappily; the camera trails it more slowly, so
-        // the ship visibly banks and slides across a steady frame.
-        let (px, py) = (Self::ship_x(t), Self::ship_y(t));
-        let ks = 1.0 - (-dt * 10.0).exp();
-        let kc = 1.0 - (-dt * 5.0).exp();
-        self.px_s += (px - self.px_s) * ks;
-        self.py_s += (py - self.py_s) * ks;
-        self.cx_s += (px - self.cx_s) * kc;
-        self.cy_s += (py - self.cy_s) * kc;
-        // Bank/pitch from the path derivatives (the ship leans into its turns).
-        let raw_bank = ((Self::ship_x(t + 0.12) - Self::ship_x(t - 0.12)) / 0.24 * 0.55).clamp(-0.9, 0.9);
-        let raw_pitch = ((Self::ship_y(t + 0.12) - Self::ship_y(t - 0.12)) / 0.24 * 0.4).clamp(-0.45, 0.45);
-        self.bank_s += (raw_bank - self.bank_s) * (1.0 - (-dt * 7.0).exp());
-        self.pitch_s += (raw_pitch - self.pitch_s) * (1.0 - (-dt * 7.0).exp());
+        let kc = 1. - (-dt * 5.).exp();
+        self.cx_s += (Self::ship_x(t) - self.cx_s) * kc;
+        self.cy_s += (Self::ship_y(t) - self.cy_s) * kc;
         let raw_fov = 62.0 + ctx.feat.rms * 8.0 + self.kick_s * 10.0;
         self.fov_s += (raw_fov - self.fov_s) * (1.0 - (-dt * 8.0).exp());
-
-        // Enemies whose hit moment just passed -> debris + shockwave, ON beat.
-        let dead = self.enemies.partition_point(|e| e.hit_t <= t);
-        if dead > self.prev_dead {
-            for e in &self.enemies[self.prev_dead..dead] {
-                let n = if e.boss { 16 } else { 10 };
-                for k in 0..n {
-                    let a = k as f32 / n as f32 * std::f32::consts::TAU;
-                    self.bursts.push(Burst {
-                        d: e.d,
-                        x: e.x,
-                        y: e.y,
-                        vx: a.cos() * (1.5 + hash01(k * 7) * 2.5),
-                        vy: a.sin() * (1.5 + hash01(k * 13) * 2.5),
-                        vz: (hash01(k * 17) - 0.5) * 6.0,
-                        life: 0.55 + hash01(k * 3) * 0.25,
-                        hot: 1.0,
-                    });
-                }
-                self.shells.push(Shell { d: e.d, x: e.x, y: e.y, age: 0.0 });
-                if e.boss {
-                    self.flash = self.flash.max(0.45);
-                }
-            }
-        }
-        self.prev_dead = dead;
-
-        for b in &mut self.bursts {
-            b.x += b.vx * dt;
-            b.y += b.vy * dt;
-            b.d += b.vz * dt;
-            b.vy -= 7.0 * dt;
-            b.life -= dt;
-            b.hot = (b.hot - dt * 2.0).max(0.0);
-        }
-        self.bursts.retain(|b| b.life > 0.0);
-        for s in &mut self.shells {
-            s.age += dt;
-        }
-        self.shells.retain(|s| s.age < 0.7);
     }
 
     fn draw(&self, ctx: &FrameCtx) {
         let t = ctx.time;
+        let d = self.dist_at(t);
         let feat = ctx.feat;
-        let d_now = self.dist_at(t);
-        let roll = self.roll_angle(t);
-
-        // ================= 2D backdrop (deep space) =========================
-        view::apply_screen_camera();
-        clear_background(ink());
+        sky(World::Orbit, self.cx_s, ctx);
         let (sw, sh) = (view::screen_w(), view::screen_h());
-        let horizon_y = sh * 0.48;
-        for i in 0..14 {
-            let k = i as f32 / 14.0;
-            draw_rectangle(0.0, horizon_y * k, sw, horizon_y / 14.0 + 1.0, mix(ink(), HORIZON, k));
-        }
-        // A low amber star on the horizon — the light source the chrome mirrors.
-        let (sunx, suny) = (sw * 0.60, horizon_y * 0.82);
-        for k in 0..8 {
-            let f = 1.0 - k as f32 / 8.0;
-            draw_circle(sunx, suny, sh * (0.030 + f * 0.075), with_alpha(amber(), 0.018 + 0.026 * (1.0 - f)));
-        }
-        draw_circle(sunx, suny, sh * 0.028, with_alpha(mix(amber_glow(), spec(), 0.5), 0.85));
-        // Star drifts, twinkling on treble.
-        let star_px = (sh / 760.0 * 2.0).max(1.5);
-        for i in 0..64 {
-            let cx = if hash01(i * 7) < 0.6 { sw * 0.26 } else { sw * 0.76 };
-            let x = cx + (hash01(i * 3 + 1) - 0.5) * sw * 0.55;
-            let y = hash01(i * 3 + 2) * sh * 0.85;
-            let tw = 0.5 + 0.5 * ((t * (1.0 + hash01(i) * 3.0) + i as f32).sin());
-            draw_rectangle(x, y, star_px, star_px, with_alpha(spec(), (0.06 + 0.30 * feat.treble) * tw));
-        }
-        // Far asteroid-belt silhouette = the spectrum.
-        let bw = sw / feat.bands.len() as f32;
-        for (i, &e) in feat.bands.iter().enumerate() {
-            let h = sh * (0.01 + e * e * 0.06);
-            draw_rectangle(i as f32 * bw, horizon_y - h, bw * 0.92, h, mix(ink(), teal_deep(), 0.8));
-        }
-        draw_rectangle(0.0, horizon_y, sw, sh - horizon_y, HORIZON);
-
-        // ================= 3D pass ==========================================
-        // The camera is LEVEL — it trails the ship with lag and a whisper of
-        // sympathetic bank, and it NEVER barrel-rolls with the ship.
-        let cam_pos = vec3(self.cx_s * 0.8, self.p_cam_h + (self.cy_s - 1.15) * 0.3 + self.kick_s * 0.08, 5.4);
-        set_camera(&Camera3D {
-            position: cam_pos,
-            target: vec3(self.cx_s * 0.9, 0.95 + (self.cy_s - 1.15) * 0.5, -8.0),
-            up: vec3(self.bank_s * 0.10, 1.0, 0.0).normalize(),
+        let cam = Camera3D {
+            position: vec3(
+                self.cx_s * 0.76,
+                self.p_cam_h + 1.32 + (self.cy_s - 2.16) * 0.36 + self.kick_s * 0.09,
+                5.69,
+            ),
+            target: vec3(self.cx_s * 0.89, 2.49, -8.),
+            up: Vec3::Y,
             fovy: self.fov_s.to_radians(),
-            aspect: Some(view::screen_w() / view::screen_h()),
+            aspect: Some(sw / sh),
             render_target: view::export_target(),
             ..Default::default()
-        });
+        };
+        set_camera(&cam);
+        let mut m = Scene::default();
+        trench(&mut m, d, ctx, Self::ship_x(t));
 
-        // ---- the trench: wet-chrome floor + panel walls, UVs streaming with
-        // distance so the whole world travels past (the Beat Surfer treatment).
-        let (zn, zf) = (6.0f32, -FAR);
-        let vrate = 0.075;
-        let light_dir = vec3(-0.22, -0.68, 0.42); // matches the backdrop sun ahead-right
-        let light_color = { let c = mix(amber(), spec(), 0.45); vec3(c.r, c.g, c.b) * 1.6 };
-        let ambient = { let s = mix(slate(), teal_deep(), 0.5); vec3(s.r, s.g, s.b) * 1.7 };
-        fn quad_into(cv: &mut Vec<Vertex>, ci: &mut Vec<u16>, c: [Vec3; 4], uv: [(f32, f32); 4], nrm: Vec3, col: Color) {
-            let b = cv.len() as u16;
-            for k in 0..4 {
-                let mut v = Vertex::new(c[k].x, c[k].y, c[k].z, uv[k].0, uv[k].1, col);
-                v.normal = vec4(nrm.x, nrm.y, nrm.z, 0.0);
-                cv.push(v);
-            }
-            ci.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-        }
-        let (v0, v1) = ((d_now - zn) * vrate, (d_now - zf) * vrate);
-        let floor_c = mix(slate(), teal(), 0.32);
-        let wall_c = mix(slate(), teal(), 0.30);
-        let mut fv: Vec<Vertex> = Vec::with_capacity(4);
-        let mut fi: Vec<u16> = Vec::new();
-        quad_into(
-            &mut fv,
-            &mut fi,
-            [vec3(-ROAD_HALF, 0.0, zn), vec3(ROAD_HALF, 0.0, zn), vec3(ROAD_HALF, 0.0, zf), vec3(-ROAD_HALF, 0.0, zf)],
-            [(0.0, v0), (1.3, v0), (1.3, v1), (0.0, v1)],
-            vec3(0.0, 1.0, 0.0),
-            floor_c,
-        );
-        material3d::bind(
-            material3d::Surface::Chrome,
-            &material3d::LitParams {
-                cam: cam_pos,
-                light_dir,
-                light_color,
-                ambient,
-                horizon: HORIZON,
-                metal: 1.0,
-                rough: 1.5, // wet deck: mirror-ish but diffused
-                tile: vec2(1.2, 1.0),
-                pulse: 0.0,
-            },
-        );
-        draw_mesh(&Mesh { vertices: fv, indices: fi, texture: None });
-        let mut wv: Vec<Vertex> = Vec::with_capacity(8);
-        let mut wi: Vec<u16> = Vec::new();
-        for side in [-1.0f32, 1.0] {
-            let x = side * ROAD_HALF;
-            quad_into(
-                &mut wv,
-                &mut wi,
-                [vec3(x, 0.0, zn), vec3(x, WALL_H, zn), vec3(x, WALL_H, zf), vec3(x, 0.0, zf)],
-                [(0.0, v0), (0.9, v0), (0.9, v1), (0.0, v1)],
-                vec3(-side, 0.0, 0.0),
-                wall_c,
-            );
-        }
-        material3d::bind(
-            material3d::Surface::Panel,
-            &material3d::LitParams {
-                cam: cam_pos,
-                light_dir,
-                light_color,
-                ambient,
-                horizon: HORIZON,
-                metal: 0.5,
-                rough: 0.9,
-                tile: vec2(1.0, 1.0),
-                pulse: 0.0,
-            },
-        );
-        draw_mesh(&Mesh { vertices: wv, indices: wi, texture: None });
-        material3d::unbind();
-
-        // Wall light strips ticking past (mid-band lit), and overhead arches.
-        let strip_gap = 13.0;
-        let mut kd = ((d_now - 4.0) / strip_gap).ceil() as i32;
-        loop {
-            let sd = kd as f32 * strip_gap;
-            let z = -(sd - d_now);
+        // Angular fragments above the trench. Rotate local bases as a rigid
+        // body, never rescale a stationary bounding box to simulate spin.
+        let first = self.rocks.partition_point(|r| r.d < d - 4.);
+        for r in &self.rocks[first..] {
+            let z = d - r.d;
             if z < -FAR {
                 break;
             }
-            let lit = mix(teal_deep(), teal(), (0.25 + feat.mid * 0.75).min(1.0));
-            for side in [-1.0f32, 1.0] {
-                draw_cube(vec3(side * (ROAD_HALF - 0.06), 2.6, z), vec3(0.06, 0.5, 0.18), None, fog(lit, -z));
-            }
-            kd += 1;
+            let a = t * 0.33 + r.seed as f32;
+            let rot = Quat::from_rotation_x(a) * Quat::from_rotation_y(a * 0.74);
+            let k = r.r * 0.61;
+            m.stone.loft(
+                vec3(r.x, r.y, z),
+                [rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z],
+                &[
+                    (-k, 0., 0.),
+                    (-k * 0.52, k * 0.88, k * 0.61),
+                    (k * 0.07, k * 0.66, k),
+                    (k * 0.62, k * 0.87, k * 0.68),
+                    (k, 0., 0.),
+                ],
+                7,
+                mix(slate(), spec(), 0.19 + 0.11 * feat.mid),
+            );
         }
-        let arch_gap = 31.0;
-        let mut ka = ((d_now - 4.0) / arch_gap).ceil() as i32;
-        loop {
-            let ad = ka as f32 * arch_gap;
-            let z = -(ad - d_now);
+        let first = self.rings.partition_point(|r| r.d < d - 3.);
+        for r in &self.rings[first..] {
+            let z = d - r.d;
             if z < -FAR {
                 break;
             }
-            let post = mix(slate(), ink(), 0.35);
-            draw_cube(vec3(0.0, WALL_H + 0.15, z), vec3(ROAD_HALF * 2.0 + 0.8, 0.3, 0.5), None, fog(post, -z));
-            for side in [-1.0f32, 1.0] {
-                draw_cube(vec3(side * (ROAD_HALF + 0.2), WALL_H * 0.5, z), vec3(0.4, WALL_H, 0.5), None, fog(post, -z));
-            }
-            let lamp = mix(mix(teal_deep(), amber(), 0.3), amber_glow(), (feat.bass * 0.9).min(1.0));
-            draw_cube(vec3(0.0, WALL_H - 0.05, z), vec3(0.35, 0.12, 0.12), None, fog(lamp, -z));
-            ka += 1;
-        }
-
-        // Asteroids tumbling past above the trench (mid-band scenery).
-        for r in &self.rocks {
-            let z = -(r.d - d_now);
-            if !(-FAR..=2.0).contains(&z) {
-                continue;
-            }
-            let s = r.r * (0.7 + 0.4 * feat.mid);
-            let spin = t * 0.5 + r.seed as f32;
-            draw_cube(vec3(r.x, r.y, z), vec3(s, s * 0.8, s) * (1.0 + 0.1 * spin.sin()), None, fog(mix(slate(), ink(), 0.5), -z));
-            // Wire edges only up close — fogged wires read BRIGHTER than the
-            // ink sky at distance, so far rocks would pop as floating outlines.
-            if z > -38.0 {
-                draw_cube_wires(vec3(r.x, r.y, z), vec3(s, s * 0.8, s) * 1.02, fog(mix(slate(), teal_deep(), 0.5), -z));
-            }
-        }
-
-        // Checkpoint rings, threaded exactly by the flight path.
-        for r in &self.rings {
-            let z = -(r.d - d_now);
-            if !(-FAR..=2.0).contains(&z) {
-                continue;
-            }
-            let passing = (d_now - r.d).abs() < 1.5;
-            let base = if r.gold { amber() } else { teal() };
-            let c = if passing { mix(base, spec(), 0.7) } else { mix(base, spec(), 0.2 + 0.35 * feat.treble) };
-            let rr = 1.9 + 0.15 * feat.mid;
-            let segs = 16;
-            for k in 0..segs {
-                let a = k as f32 / segs as f32 * std::f32::consts::TAU;
-                draw_cube(vec3(r.x + a.cos() * rr, r.y + a.sin() * rr, z), vec3(0.18, 0.18, 0.4), None, fog(c, -z));
-            }
-        }
-
-        // Enemy fighters, banked into their slots; they flush hot as their
-        // beat arrives (the volley's kill moment), then burst exactly on it.
-        for e in &self.enemies {
-            if e.hit_t <= t {
-                continue;
-            }
-            let z = -(e.d - d_now);
-            if !(-FAR..=2.0).contains(&z) {
-                continue;
-            }
-            let near = (1.0 - ((e.hit_t - t) / 0.25).min(1.0)).max(0.0);
-            let s = if e.boss { 1.35 + 0.3 * feat.bass } else { 1.0 };
-            let bank = (e.x - Self::ship_x(t)) * -0.12 + (hash01(e.seed) - 0.5) * 0.3;
-            let body = mix(mix(slate(), style::active().ember_shadow, 0.5), amber(), 0.25 + near * 0.6);
-            draw_wedge(vec3(e.x, e.y, z), s, bank, body, mix(body, ink(), 0.4));
-            if e.boss {
-                draw_cube_wires(vec3(e.x, e.y, z), vec3(1.9, 1.3, 1.9) * s, with_alpha(amber_glow(), 0.45 + near * 0.4));
-            }
-        }
-
-        // ---- the ship: a chrome fighter in its OWN rolled frame -------------
-        // Bank + barrel roll rotate these basis vectors; the world stays put.
-        let ship = vec3(self.px_s, self.py_s, -1.8);
-        let ang = roll + self.bank_s;
-        let (sr, cr) = ang.sin_cos();
-        let right = vec3(cr, sr, 0.0);
-        let up_l = vec3(-sr, cr, 0.0);
-        let fwd = vec3(0.0, self.pitch_s * 0.35, -1.0).normalize();
-        // Chrome hull (one small lit mesh: tapered fuselage + swept wings).
-        let mut sv: Vec<Vertex> = Vec::new();
-        let mut si: Vec<u16> = Vec::new();
-        let hull = mix(spec(), teal(), 0.18);
-        let mut squad = |a: Vec3, b: Vec3, c: Vec3, d: Vec3, n_l: Vec3, col: Color| {
-            let w = |v: Vec3| ship + right * v.x + up_l * v.y + fwd * (-v.z);
-            let n = (right * n_l.x + up_l * n_l.y + fwd * (-n_l.z)).normalize();
-            quad_into(&mut sv, &mut si, [w(a), w(b), w(c), w(d)], [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5)], n, col);
-        };
-        // fuselage: nose at z=-1.1 (forward), tail at z=+0.9, tapered
-        let (nw, nh, tw2, th) = (0.16f32, 0.11f32, 0.32f32, 0.20f32);
-        squad(vec3(-nw, nh, -1.1), vec3(nw, nh, -1.1), vec3(tw2, th, 0.9), vec3(-tw2, th, 0.9), vec3(0.0, 1.0, -0.12), hull); // top
-        squad(vec3(-nw, -nh, -1.1), vec3(-tw2, -th, 0.9), vec3(tw2, -th, 0.9), vec3(nw, -nh, -1.1), vec3(0.0, -1.0, -0.12), mix(hull, ink(), 0.25)); // belly
-        squad(vec3(-nw, nh, -1.1), vec3(-tw2, th, 0.9), vec3(-tw2, -th, 0.9), vec3(-nw, -nh, -1.1), vec3(-1.0, 0.0, -0.1), hull); // left
-        squad(vec3(nw, nh, -1.1), vec3(nw, -nh, -1.1), vec3(tw2, -th, 0.9), vec3(tw2, th, 0.9), vec3(1.0, 0.0, -0.1), hull); // right
-        // Swept wings: PLATES with real thickness, dihedral tipped up enough
-        // that the top surface catches the chase camera (paper-thin quads read
-        // as hairlines from behind-above).
-        for side in [-1.0f32, 1.0] {
-            let (r0, r1) = (side * 0.30, side * 1.62);
-            let wing_c = mix(hull, teal(), 0.10);
-            let (y0, y1) = (0.0f32, 0.24f32); // root .. tip height (dihedral)
-            let th_w = 0.05; // plate thickness
-            // top + bottom + leading-edge face
-            squad(vec3(r0, y0 + th_w, -0.35), vec3(r1, y1 + th_w, 0.7), vec3(r1, y1 + th_w, 1.02), vec3(r0, y0 + th_w, 0.55), vec3(side * -0.18, 1.0, 0.0), wing_c);
-            squad(vec3(r0, y0, -0.35), vec3(r0, y0, 0.55), vec3(r1, y1, 1.02), vec3(r1, y1, 0.7), vec3(side * -0.18, -1.0, 0.0), mix(wing_c, ink(), 0.3));
-            squad(vec3(r0, y0, -0.35), vec3(r1, y1, 0.7), vec3(r1, y1 + th_w, 0.7), vec3(r0, y0 + th_w, -0.35), vec3(side * 0.3, 0.1, -1.0), wing_c);
-        }
-        material3d::bind(
-            material3d::Surface::Chrome,
-            &material3d::LitParams {
-                cam: cam_pos,
-                light_dir,
-                light_color,
-                ambient,
-                horizon: HORIZON,
-                metal: 1.0,
-                rough: 0.7,
-                tile: vec2(1.0, 1.0),
-                pulse: feat.bass * 0.3,
-            },
-        );
-        draw_mesh(&Mesh { vertices: sv, indices: si, texture: None });
-        material3d::unbind();
-        // Unlit accents in the same frame: canopy, fins, engines, wingtips.
-        let part = |c_l: Vec3, e1: Vec3, e2: Vec3, e3: Vec3, col: Color| {
-            let we1 = right * e1.x + up_l * e1.y + fwd * (-e1.z);
-            let we2 = right * e2.x + up_l * e2.y + fwd * (-e2.z);
-            let we3 = right * e3.x + up_l * e3.y + fwd * (-e3.z);
-            let wc = ship + right * c_l.x + up_l * c_l.y + fwd * (-c_l.z);
-            draw_affine_parallelepiped(wc - we1 * 0.5 - we2 * 0.5 - we3 * 0.5, we1, we2, we3, None, col);
-        };
-        let box_e = |w: f32, h: f32, l: f32| (vec3(w, 0.0, 0.0), vec3(0.0, h, 0.0), vec3(0.0, 0.0, l));
-        // canopy: a low teal-glass wedge behind the nose
-        let (e1, e2, e3) = box_e(0.20, 0.11, 0.5);
-        part(vec3(0.0, 0.17, -0.30), e1, e2, e3, mix(teal_deep(), spec(), 0.30));
-        // twin fins, short and RAKED OUTWARD (sheared up-vector)
-        for side in [-1.0f32, 1.0] {
-            part(
-                vec3(side * 0.22, 0.26, 0.72),
-                vec3(0.05, 0.0, 0.0),
-                vec3(side * 0.14, 0.30, 0.06), // raked blade
-                vec3(0.0, 0.0, 0.34),
-                mix(slate(), teal_deep(), 0.5),
-            );
-            // wingtip lights
-            let (e1, e2, e3) = box_e(0.08, 0.08, 0.10);
-            part(vec3(side * 1.58, 0.26, 0.86), e1, e2, e3, mix(amber_glow(), spec(), 0.4));
-        }
-        // engines: two restrained cores + a soft exhaust glow
-        let eng = mix(mix(teal(), amber(), (feat.rms * 1.2).min(1.0)), ink(), 0.15);
-        let eg = 0.10 * (1.0 + 0.5 * feat.bass);
-        for side in [-1.0f32, 1.0] {
-            let (e1, e2, e3) = box_e(eg, eg, 0.08);
-            part(vec3(side * 0.15, -0.02, 0.96), e1, e2, e3, eng);
-            let (e1, e2, e3) = box_e(eg * 0.55, eg * 0.55, 0.16);
-            part(vec3(side * 0.15, -0.02, 1.08), e1, e2, e3, with_alpha(mix(eng, spec(), 0.5), 0.55));
-        }
-
-        // Lasers — fired with lead so they strike exactly on the beat.
-        for s in &self.shots {
-            if t < s.fire_t || t >= s.hit_t {
-                continue;
-            }
-            let ez = -(s.td - d_now);
-            if ez < -FAR {
-                continue;
-            }
-            let k = ((t - s.fire_t) / (s.hit_t - s.fire_t)).clamp(0.0, 1.0);
-            let target = vec3(s.tx, s.ty, ez);
-            let c = style::grade((0.4 + 0.55 * s.power).clamp(0.0, 0.95));
-            let muzzles: &[f32] = if s.twin { &[-1.5, 1.5] } else { &[0.0] };
-            for &mxo in muzzles {
-                let muzzle = ship + right * mxo + up_l * 0.12 - fwd * -0.2;
-                let pos = muzzle + (target - muzzle) * k;
-                draw_cube(pos, vec3(0.09, 0.09, 0.7), None, c);
-                draw_line_3d(muzzle, pos, with_alpha(c, 0.45));
-                if k < 0.12 {
-                    draw_cube(muzzle, vec3(0.16, 0.16, 0.16), None, with_alpha(mix(c, spec(), 0.5), 0.8));
+            let center = vec3(r.x, r.y, z);
+            let tint = if r.gold { amber_glow() } else { teal() };
+            let color = mix(tint, spec(), (1. - z.abs() / 3.).max(0.) * 0.64);
+            let point = |k: f32, radius: f32| {
+                let (s, c) = (k * TAU / 48. + t * 0.23).sin_cos();
+                center + vec3(c, s, 0.) * radius
+            };
+            for i in 0..48 {
+                let f = i as f32;
+                m.alloy.beam(
+                    point(f, 1.897),
+                    point(f + 1.03, 1.897),
+                    0.141,
+                    teal_deep(),
+                    0.,
+                );
+                if i % 12 < 10 {
+                    m.enamel.beam(
+                        point(f, 1.808),
+                        point(f + 1.024, 1.808),
+                        0.044,
+                        color,
+                        1.5 + feat.treble,
+                    );
+                } else {
+                    m.enamel.beam(
+                        point(f, 1.897) + Vec3::Z * 0.085,
+                        point(f + 0.81, 1.897) + Vec3::Z * 0.085,
+                        0.063,
+                        amber_glow(),
+                        1.6,
+                    );
                 }
             }
         }
-
-        // Explosions: debris + an expanding wire shockwave.
-        for b in &self.bursts {
-            let z = -(b.d - d_now);
-            if z < -FAR {
+        let ship = |time| vec3(Self::ship_x(time), Self::ship_y(time), 0.);
+        interceptor(&mut m, ship(t), self.attitude(t), ctx);
+        let first = self.enemies.partition_point(|e| e.hit_t < t - 0.8);
+        let mut aim = None;
+        for e in &self.enemies[first..] {
+            let target = vec3(e.x, e.y, d - e.d);
+            if target.z < -FAR {
+                break;
+            }
+            let age = t - e.hit_t;
+            if age >= 0. {
+                if target.z > 3. {
+                    continue;
+                }
+                let fade = (1. - age / 0.8).max(0.);
+                let hot = (1. - age * 2.8).max(0.);
+                let c = mix(amber(), spec(), hot);
+                for k in 0..if e.boss { 18 } else { 12 } {
+                    let id = e.seed * 89 + k;
+                    let (s, co) = (hash01(id) * TAU).sin_cos();
+                    let velocity = vec3(co, s, hash01(id * 3) - 0.5) * (1.5 + hash01(id * 7) * 2.6);
+                    let pos = target + velocity * age - Vec3::Y * age * age * 2.4;
+                    m.enamel.beam(
+                        pos - velocity * 0.069 * fade,
+                        pos + velocity * 0.01,
+                        0.052 * fade,
+                        c,
+                        0.03 + fade * 1.63,
+                    );
+                }
+                if age < 0.32 {
+                    let ring = |i: i32| {
+                        let (s, c) = (TAU * i as f32 / 24.).sin_cos();
+                        target + vec3(c, s, 0.) * (0.172 + age * 2.88)
+                    };
+                    for i in 0..24 {
+                        m.enamel.beam(
+                            ring(i),
+                            ring(i + 1),
+                            0.039 * (1. - age / 0.32),
+                            c,
+                            1.5 - age * 4.,
+                        );
+                    }
+                }
                 continue;
             }
-            let k = (b.life / 0.8).clamp(0.0, 1.0);
-            let c = mix(style::active().ember_shadow, mix(amber(), spec(), b.hot), k);
-            draw_cube(vec3(b.x, b.y, z), vec3(0.12, 0.12, 0.12) * k, None, fog(c, -z));
-        }
-        for s in &self.shells {
-            let z = -(s.d - d_now);
-            if z < -FAR {
+            drone(&mut m, target, e, t);
+            if aim.is_none() && age > -1.42 {
+                aim = Some((target, age));
+            }
+            if age < -LEAD {
                 continue;
             }
-            let rr = 0.3 + s.age * 2.4;
-            let a = (1.0 - s.age / 0.7).clamp(0.0, 1.0) * 0.6;
-            draw_cube_wires(vec3(s.x, s.y, z), vec3(rr, rr, rr), with_alpha(mix(amber(), spec(), 0.3), a));
+            let fire = e.hit_t - LEAD;
+            let phase = 1. + age / LEAD;
+            let c = mix(teal(), spec(), 0.23 + 0.24 * e.power);
+            let sides: &[f32] = if e.power > 0.35 {
+                &[-1., 1.]
+            } else if e.x < 0. {
+                &[-1.]
+            } else {
+                &[1.]
+            };
+            for &s in sides {
+                // Preserve the emitter's position at launch in world space.
+                // Banking or rolling after launch cannot bend the projectile.
+                let muzzle = ship(fire)
+                    + self.attitude(fire) * (HARDPOINT * vec3(s, 1., 1.))
+                    + Vec3::Z * (d - self.dist_at(fire));
+                let head = muzzle.lerp(target, phase);
+                let tail = muzzle.lerp(target, (phase - 0.12).max(0.));
+                m.enamel.beam(tail, head, 0.047, c, 1.98);
+                m.enamel.beam(
+                    muzzle.lerp(target, (phase - 0.46).max(0.)),
+                    tail,
+                    0.017,
+                    teal(),
+                    0.99,
+                );
+                m.enamel
+                    .beam(head, head + Vec3::Z * 0.09, 0.069, spec(), 2.3);
+            }
         }
+        m.draw(World::Orbit, cam.position, feat.bass * 0.47);
 
-        // ================= 2D HUD ===========================================
+        // Project the live target into camera space. Brackets converge
+        // during the lock and disappear in the absence of a target.
         view::apply_screen_camera();
-        if self.p_reticle > 0.5 {
-            let (cx, cy) = (sw * 0.5, sh * 0.46);
-            let r = sh * 0.045;
-            let c = with_alpha(spec(), 0.6);
-            for (dx, dy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                draw_line(cx + dx * r, cy + dy * r, cx + dx * r * 0.55, cy + dy * r, 2.0, c);
-                draw_line(cx + dx * r, cy + dy * r, cx + dx * r, cy + dy * r * 0.55, 2.0, c);
+        if self.p_reticle > 0.5
+            && let Some((point, age)) = aim
+        {
+            let p = cam.matrix().project_point3(point);
+            let center = vec2((p.x + 1.) * sw * 0.5, (1. - p.y) * sh * 0.5);
+            let radius = sh * (0.029 - age * 0.016);
+            let c = with_alpha(mix(teal(), spec(), 0.72), 0.83);
+            for i in 0..4 {
+                let (s, co) = (TAU * (i as f32 + 0.5) / 4.).sin_cos();
+                let a = center + vec2(co, s) * radius;
+                for dir in [vec2(co, 0.), vec2(0., s)] {
+                    let b = a - dir * radius * 0.48;
+                    draw_line(a.x, a.y, b.x, b.y, (sh * 0.0021).max(1.), c);
+                }
             }
-            draw_circle_lines(cx, cy - sh * 0.09, sh * 0.015 + feat.treble * 5.0, 1.5, with_alpha(amber(), 0.6));
         }
-        draw_rectangle(sw * 0.04, sh * 0.93, sw * 0.16 * feat.rms.clamp(0.05, 1.0), sh * 0.012, with_alpha(teal(), 0.7));
-        if self.flash > 0.001 {
-            draw_rectangle(0.0, 0.0, sw, sh, with_alpha(spec(), 0.45 * self.flash));
-        }
+    }
+}
 
-        style::finish();
-        set_default_camera();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seek_uses_the_current_camera_and_formation() {
+        let track = course::test_track();
+        let feat = crate::analysis::Features::default();
+        let time = 13.4;
+        let mut game = RailShooter::new();
+        game.reset(&track);
+        game.update(&FrameCtx {
+            wave: &[],
+            feat: &feat,
+            track: &track,
+            time,
+            dt: 1. / 60.,
+        });
+        assert_eq!(game.cx_s, RailShooter::ship_x(time));
+        assert_eq!(game.cy_s, RailShooter::ship_y(time));
+        let i = game.enemies.partition_point(|e| e.hit_t < time - 0.8);
+        assert!(i > 0 && i < game.enemies.len());
+    }
+
+    #[test]
+    fn checkpoint_and_volley_share_the_measured_beat() {
+        let mut game = RailShooter::new();
+        game.reset(&course::test_track());
+        assert!(!game.rings.is_empty() && !game.rolls.is_empty());
+        for r in &game.rings {
+            let ev = game.course.iter().find(|ev| ev.d == r.d).unwrap();
+            assert_eq!(r.x, RailShooter::ship_x(ev.t));
+            assert_eq!(r.y, RailShooter::ship_y(ev.t));
+        }
+        for e in &game.enemies {
+            assert!((e.d - game.dist_at(e.hit_t) - KILL_AHEAD).abs() < 0.0001);
+        }
+        let t = game.rolls[0];
+        assert!((game.roll_angle(t + ROLL_DUR / 2.) - TAU / 2.).abs() < 0.0001);
+        game.set_param("Roll", 0.);
+        assert_eq!(game.roll_angle(t + ROLL_DUR / 2.), 0.);
     }
 }

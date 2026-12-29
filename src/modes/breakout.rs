@@ -11,31 +11,36 @@
 //! smoothed in space and over time, and pulses with loudness, so it flows and
 //! breathes instead of jittering.
 
+use crate::material3d::arcade::SCREEN_VERTEX;
+use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::prelude::*;
+use macroquad::prelude::{Vec2, Vec4};
 use rapier2d::prelude::*;
-use std::sync::mpsc::{channel, Receiver};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, channel};
 
 use crate::analysis::N_BANDS;
 use crate::modes::{Category, FrameCtx, Mode, Param};
-use crate::style::{amber, hash01, mix, slate, spec, teal, teal_deep, with_alpha};
+use crate::style::{amber, amber_glow, hash01, ink, mix, spec, teal, teal_deep, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 // 16:9 world (AW x AH) — fills a 16:9 frame exactly, which is what the video
 // exporter wants. Small ball + small bricks confined to the top leave a large
 // open court below.
 const BALL_R: f32 = 0.16;
-const PADDLE_BASE_Y: f32 = 0.5;
+const PADDLE_BASE_Y: f32 = 1.73;
 const PADDLE_FLOOR: f32 = 0.1;
 const WAVE_PTS: usize = 110;
-const BRICK_TOP: f32 = 8.85;
+const BRICK_TOP: f32 = 8.69;
 
 // Defaults for the live-tunable settings exposed via params().
 const DEF_BALL_SPEED: f32 = 3.5;
 const DEF_PADDLE_AMP: f32 = 1.5;
-const DEF_BRICK_FILL: f32 = 0.55; // brick size as a fraction of its grid cell
-const DEF_COURT: f32 = 7.7; // brick_bottom; higher = bricks higher = bigger court
-const DEF_COLS: usize = 34;
+const DEF_BRICK_FILL: f32 = 0.83; // brick size as a fraction of its grid cell
+const DEF_COURT: f32 = 6.43; // brick_bottom; higher = bricks higher = bigger court
+const DEF_COLS: usize = 24;
 const DEF_ROWS: usize = 6;
 
 struct Brick {
@@ -86,7 +91,6 @@ pub struct Breakout {
     n_balls: usize,
     paddle: ColliderHandle,
     bricks: Vec<Brick>,
-    total_bricks: u32,
 
     // live-tunable settings (see params()/set_param())
     ball_speed: f32,
@@ -101,8 +105,7 @@ pub struct Breakout {
     _force_recv: Receiver<ContactForceEvent>,
     events: ChannelEventCollector,
 
-    /// A longer audio window (~140ms) the paddle reads, so its smoothed curve
-    /// shows real bass-shaped amplitude instead of a flat 46ms snapshot.
+    /// A sample-rate-independent 90 ms search window around the playhead.
     paddle_buf: Vec<f32>,
     /// Per-point paddle height, temporally smoothed (what is drawn + collided).
     paddle_y: Vec<f32>,
@@ -110,7 +113,8 @@ pub struct Breakout {
     shards: Vec<Shard>,
     paddle_flash: f32,
     boost: f32,
-    score: u32,
+    trails: VecDeque<(f32, usize, Vec2)>,
+    seed: i32,
 }
 
 impl Breakout {
@@ -163,7 +167,10 @@ impl Breakout {
         let (force_send, _force_recv) = channel();
         let events = ChannelEventCollector::new(col_send, force_send);
 
-        let params = IntegrationParameters { dt: 1.0 / 60.0, ..Default::default() };
+        let params = IntegrationParameters {
+            dt: 1.0 / 60.0,
+            ..Default::default()
+        };
 
         let mut me = Breakout {
             bodies,
@@ -177,11 +184,13 @@ impl Breakout {
             pipeline: PhysicsPipeline::new(),
             params,
             static_body,
-            balls: vec![Ball { body: ball, collider: ball_collider }],
+            balls: vec![Ball {
+                body: ball,
+                collider: ball_collider,
+            }],
             n_balls: 1,
             paddle,
             bricks: Vec::new(),
-            total_bricks: 0,
             ball_speed: DEF_BALL_SPEED,
             ball_size: 1.0,
             paddle_amp: DEF_PADDLE_AMP,
@@ -192,13 +201,16 @@ impl Breakout {
             col_recv,
             _force_recv,
             events,
-            paddle_buf: vec![0.0; 6144],
+            paddle_buf: vec![0.0; 3969],
             paddle_y: vec![PADDLE_BASE_Y; WAVE_PTS],
-            paddle_world: vec![(0.0, PADDLE_BASE_Y); WAVE_PTS],
+            paddle_world: (0..WAVE_PTS)
+                .map(|i| (i as f32 * AW / (WAVE_PTS - 1) as f32, PADDLE_BASE_Y))
+                .collect(),
             shards: Vec::new(),
             paddle_flash: 0.0,
             boost: 1.0,
-            score: 0,
+            trails: VecDeque::new(),
+            seed: 0,
         };
         me.build_wall();
         me
@@ -210,12 +222,13 @@ impl Breakout {
         let old: Vec<ColliderHandle> = self.bricks.iter().map(|b| b.handle).collect();
         self.bricks.clear();
         for h in old {
-            self.colliders.remove(h, &mut self.islands, &mut self.bodies, false);
+            self.colliders
+                .remove(h, &mut self.islands, &mut self.bodies, false);
         }
 
         let margin = 0.4f32;
         let area_w = AW - margin * 2.0;
-        let slot = area_w / self.cols as f32;
+        let slot = area_w / (self.cols as f32 + 0.5);
         let rgap = (BRICK_TOP - self.court) / self.rows as f32;
         let bh = rgap * self.brick_fill / 2.0;
         let denom = (self.rows.max(2) - 1) as f32;
@@ -227,8 +240,7 @@ impl Breakout {
             let tone = 0.30 + 0.45 * (1.0 - r as f32 / denom);
             for c in 0..self.cols {
                 let seed = (r as i32) * 131 + (c as i32) * 17;
-                let jw = 1.0 + (hash01(seed) - 0.5) * 0.12; // width ±6%
-                let bw = slot * self.brick_fill / 2.0 * jw;
+                let bw = slot * self.brick_fill / 2.0;
                 let x = margin + (c as f32 + 0.5) * slot + bond;
                 let y = self.court + (r as f32 + 0.5) * rgap;
                 let col = ColliderBuilder::cuboid(bw, bh)
@@ -237,7 +249,9 @@ impl Breakout {
                     .friction(0.0)
                     .active_events(ActiveEvents::COLLISION_EVENTS)
                     .build();
-                let handle = self.colliders.insert_with_parent(col, self.static_body, &mut self.bodies);
+                let handle =
+                    self.colliders
+                        .insert_with_parent(col, self.static_body, &mut self.bodies);
                 let lift = 1.0 + (hash01(seed + 7) - 0.5) * 0.16; // brightness ±8%
                 self.bricks.push(Brick {
                     handle,
@@ -252,7 +266,7 @@ impl Breakout {
                 });
             }
         }
-        self.total_bricks = self.bricks.len() as u32;
+        self.shards.clear();
     }
 
     /// Spawn one ball body + collider (no gravity; speed held each frame).
@@ -265,7 +279,9 @@ impl Breakout {
             .friction(0.0)
             .active_events(ActiveEvents::COLLISION_EVENTS)
             .build();
-        let collider = self.colliders.insert_with_parent(col, body, &mut self.bodies);
+        let collider = self
+            .colliders
+            .insert_with_parent(col, body, &mut self.bodies);
         self.balls.push(Ball { body, collider });
     }
 
@@ -296,8 +312,9 @@ impl Breakout {
     fn serve_ball(&mut self, i: usize) {
         let n = self.balls.len().max(1);
         let body = self.balls[i].body;
-        let dir = if macroquad::rand::gen_range(0.0, 1.0) < 0.5 { -1.0 } else { 1.0 };
-        let vx = macroquad::rand::gen_range(1.6, 2.8) * dir;
+        let dir = if hash01(self.seed) < 0.5 { -1. } else { 1. };
+        self.seed = self.seed.wrapping_add(1);
+        let vx = (1.6 + 1.2 * hash01(self.seed)) * dir;
         let speed = self.ball_speed;
         let x = AW * (0.28 + 0.44 * (i as f32 + 0.5) / n as f32);
         if let Some(rb) = self.bodies.get_mut(body) {
@@ -307,6 +324,7 @@ impl Breakout {
     }
 
     fn serve(&mut self) {
+        self.trails.clear();
         for i in 0..self.balls.len() {
             self.serve_ball(i);
         }
@@ -334,26 +352,21 @@ impl Breakout {
     /// Amplitude pulses with loudness.
     /// Returns the largest point movement this frame, so the caller can skip
     /// rebuilding the collider when the surface is effectively still.
-    fn reshape_paddle(&mut self, _rms: f32, dt: f32) -> f32 {
+    fn reshape_paddle(&mut self, dt: f32) -> f32 {
         let n = self.paddle_buf.len();
-        // 1) ZERO-CROSSING TRIGGER — phase-lock the waveform so it HOLDS STILL.
-        //    Without this the window scrolls every frame and scaling the height
-        //    amplifies that scroll into jitter (the exact bug). Find a rising edge
-        //    through zero in the head of the buffer; sample the span after it.
-        // A SHORT span (~35ms) so the waveform reads as a wave in 110 points
-        // instead of being averaged into a flat line.
-        let span = (n / 4).max(1);
-        let mut start = 0usize;
-        for i in 1..(n - span).max(1) {
-            if self.paddle_buf[i - 1] < 0.0 && self.paddle_buf[i] >= 0.0 {
-                start = i;
-                break;
-            }
-        }
+        // Centre on the nearest rising zero crossing. This locks periodic
+        // bass while keeping the displayed signal near the audible transient.
+        let span = (n * 2 / 5).max(2);
+        let half = span / 2;
+        let center = (half..n - half)
+            .filter(|&i| self.paddle_buf[i - 1] <= 0. && self.paddle_buf[i] > 0.)
+            .min_by_key(|i| i.abs_diff(n / 2))
+            .unwrap_or(n / 2);
+        let start = center - half;
         // 2) Sample the triggered span to control points with only LIGHT averaging
         //    (anti-alias) — not a heavy low-pass that flattens the amplitude.
         let mut pts = [0.0f32; WAVE_PTS];
-        let avg = 3usize;
+        let avg = (span / WAVE_PTS / 2).max(1);
         for i in 0..WAVE_PTS {
             let c = start + (i as f32 / (WAVE_PTS - 1) as f32 * (span - 1) as f32) as usize;
             let lo = c.saturating_sub(avg);
@@ -380,9 +393,9 @@ impl Breakout {
         const GAIN: f32 = 3.6;
         let height = self.paddle_amp * GAIN;
         // Centre the wave high enough that it has symmetric room ABOVE and BELOW.
-        let base = PADDLE_BASE_Y + 1.8;
+        let base = PADDLE_BASE_Y;
         let half = base - PADDLE_FLOOR - 0.1; // max symmetric excursion
-        let st = (dt * 7.0).min(1.0);
+        let st = 1.0 - (-dt * 13.0).exp();
         let mut moved = 0.0f32;
         const TAPER: f32 = 0.08;
         for i in 0..WAVE_PTS {
@@ -402,6 +415,130 @@ impl Breakout {
         }
         moved
     }
+
+    fn refresh_collider(&mut self) {
+        let verts = self
+            .paddle_world
+            .iter()
+            .map(|&(x, y)| Vector::new(x, y))
+            .collect();
+        self.colliders[self.paddle].set_shape(SharedShape::polyline(verts, None));
+    }
+
+    fn step_physics(&mut self) {
+        // 2) Step physics (no gravity — straight-line reflection).
+        self.pipeline.step(
+            Vector::new(0.0, 0.0),
+            &self.params,
+            &mut self.islands,
+            &mut self.broad,
+            &mut self.narrow,
+            &mut self.bodies,
+            &mut self.colliders,
+            &mut self.impulse_joints,
+            &mut self.multibody_joints,
+            &mut self.ccd,
+            &(),
+            &self.events,
+        );
+
+        // 3) Collisions: the waveform reflects the ball; bricks break.
+        while let Ok(e) = self.col_recv.try_recv() {
+            let CollisionEvent::Started(h1, h2, _) = e else {
+                continue;
+            };
+            // Either collider may be one of our balls.
+            let b1 = self.balls.iter().any(|b| b.collider == h1);
+            let b2 = self.balls.iter().any(|b| b.collider == h2);
+            let other = if b1 {
+                h2
+            } else if b2 {
+                h1
+            } else {
+                continue;
+            };
+            if other == self.paddle {
+                self.paddle_flash = 1.0;
+            } else if let Some(i) = self
+                .bricks
+                .iter()
+                .position(|b| b.handle == other && b.alive)
+            {
+                self.bricks[i].alive = false;
+                if let Some(c) = self.colliders.get_mut(other) {
+                    c.set_sensor(true);
+                }
+                self.spawn_shards(i);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static COURT: RefCell<Option<Material>>=const {RefCell::new(None)};
+}
+
+fn court_shader() -> Material {
+    let fragment =
+        include_str!("breakout.glsl").replace("// BRDF", include_str!("../material3d/brdf.glsl"));
+    load_material(
+        ShaderSource::Glsl {
+            vertex: SCREEN_VERTEX,
+            fragment: &fragment,
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("Cool", UniformType::Float3),
+                UniformDesc::new("Deep", UniformType::Float3),
+                UniformDesc::new("Warm", UniformType::Float3),
+                UniformDesc::new("Scene", UniformType::Float4),
+            ],
+            ..Default::default()
+        },
+    )
+    .expect("Breakout lighting shader")
+}
+
+/// One quad per analytic surface. A single batch covers the full wall, even
+/// with all 896 bricks active. data.x selects brick, ball, plate or waveform.
+fn quad(mesh: &mut Mesh, v: &View, p: [Vec2; 4], uv: [Vec2; 4], data: Vec4, color: Color) {
+    let start = mesh.vertices.len() as u16;
+    for i in 0..4 {
+        let (x, y) = v.xy(p[i].x, p[i].y);
+        let mut vert = Vertex::new2(vec3(x, y, 0.), uv[i], color);
+        vert.normal = data;
+        mesh.vertices.push(vert);
+    }
+    mesh.indices
+        .extend_from_slice(&[start, start + 1, start + 2, start, start + 2, start + 3]);
+}
+
+fn surface(
+    mesh: &mut Mesh,
+    v: &View,
+    center: Vec2,
+    half: Vec2,
+    kind: f32,
+    energy: f32,
+    color: Color,
+) {
+    let uv = [vec2(-1., -1.), vec2(1., -1.), vec2(1., 1.), vec2(-1., 1.)];
+    quad(
+        mesh,
+        v,
+        uv.map(|p| center + p * half),
+        uv,
+        vec4(kind, half.x, half.y, energy),
+        color,
+    );
 }
 
 impl Mode for Breakout {
@@ -417,8 +554,8 @@ impl Mode for Breakout {
         Category::Game
     }
 
-    fn trail(&self) -> f32 {
-        0.16
+    fn own_background(&self) -> bool {
+        true
     }
 
     fn params(&self) -> Vec<Param> {
@@ -475,9 +612,9 @@ impl Mode for Breakout {
     }
 
     fn reset(&mut self, track: &Track) {
-        // Seed the serve RNG from the track so the same song always produces
-        // the same video (the exporter re-runs reset + update from frame 0).
-        macroquad::rand::srand(track.pcm.len() as u64 ^ ((track.sr as u64) << 40) | 1);
+        self.seed = (track.pcm.len() as i32) ^ track.sr as i32;
+        self.paddle_buf
+            .resize((track.sr as usize * 9 / 100).max(64), 0.);
         for b in &mut self.bricks {
             b.alive = true;
             b.anim = 1.0;
@@ -485,89 +622,70 @@ impl Mode for Breakout {
                 c.set_sensor(false);
             }
         }
-        self.score = 0;
+        self.paddle_flash = 0.;
         self.boost = 1.0;
         self.shards.clear();
         for y in &mut self.paddle_y {
             *y = PADDLE_BASE_Y;
         }
+        self.paddle_world
+            .iter_mut()
+            .for_each(|point| point.1 = PADDLE_BASE_Y);
+        self.refresh_collider();
         self.serve();
     }
 
     fn update(&mut self, ctx: &FrameCtx) {
         let feat = ctx.feat;
         let dt = ctx.dt;
-        // Step physics at the real frame delta so playback and exports at any
-        // frame rate move the ball at the same real-world speed.
-        self.params.dt = dt.clamp(1.0 / 240.0, 1.0 / 24.0);
+        if dt <= 0.0 {
+            return;
+        }
         self.paddle_flash = (self.paddle_flash - dt * 4.0).max(0.0);
-        self.boost += (1.0 - self.boost) * (dt * 3.0).min(1.0);
+        self.boost += (1.0 - self.boost) * (1.0 - (-dt * 3.).exp());
 
         // 1) Smoothed, pulsing waveform paddle. Rebuilding the polyline collider
         //    rebuilds its whole BVH (the bulk of update()), so only do it when
         //    the surface actually moved enough to change a bounce.
         ctx.track.window_at(ctx.time, &mut self.paddle_buf);
-        let moved = self.reshape_paddle(feat.rms, dt);
-        if moved > 0.005 {
-            let verts: Vec<Vector> = self.paddle_world.iter().map(|&(x, y)| Vector::new(x, y)).collect();
-            if let Some(c) = self.colliders.get_mut(self.paddle) {
-                c.set_shape(SharedShape::polyline(verts, None));
-            }
+        if self.reshape_paddle(dt) > 0.0001 {
+            self.refresh_collider();
         }
 
-        // 2) Step physics (no gravity — straight-line reflection).
-        self.pipeline.step(
-            Vector::new(0.0, 0.0),
-            &self.params,
-            &mut self.islands,
-            &mut self.broad,
-            &mut self.narrow,
-            &mut self.bodies,
-            &mut self.colliders,
-            &mut self.impulse_joints,
-            &mut self.multibody_joints,
-            &mut self.ccd,
-            &(),
-            &self.events,
-        );
-
-        // 3) Collisions: the waveform reflects the ball; bricks break.
-        let mut events = Vec::new();
-        while let Ok(e) = self.col_recv.try_recv() {
-            events.push(e);
-        }
-        for e in events {
-            let CollisionEvent::Started(h1, h2, _) = e else { continue };
-            // Either collider may be one of our balls.
-            let b1 = self.balls.iter().any(|b| b.collider == h1);
-            let b2 = self.balls.iter().any(|b| b.collider == h2);
-            let other = if b1 { h2 } else if b2 { h1 } else { continue };
-            if other == self.paddle {
-                self.paddle_flash = 1.0;
-            } else if let Some(i) = self.bricks.iter().position(|b| b.handle == other && b.alive) {
-                self.bricks[i].alive = false;
-                if let Some(c) = self.colliders.get_mut(other) {
-                    c.set_sensor(true);
-                }
-                self.spawn_shards(i);
-                self.score += 1;
-            }
+        // Preserve elapsed time at both high and low frame rates, consuming
+        // contact events before the next substep so broken bricks stop colliding.
+        let steps = (dt * 90.0).ceil().clamp(1., 12.) as usize;
+        self.params.dt = dt / steps as f32;
+        for _ in 0..steps {
+            self.step_physics();
         }
 
         // 4) Beat = a brief speed surge + paddle flash.
         if let Some(strength) = feat.beat
-            && strength > 1.8 {
-                self.boost = 1.0 + (strength * 0.10).min(0.35);
-                self.paddle_flash = self.paddle_flash.max(0.8);
-            }
+            && strength > 1.8
+        {
+            self.boost = 1.0 + (strength * 0.10).min(0.35);
+            self.paddle_flash = self.paddle_flash.max(0.8);
+        }
 
         // 5) Hold EACH ball at a constant (loudness-scaled) speed; keep a real
         //    vertical component so it always travels to the wall and back.
-        let target = (self.ball_speed + feat.rms * 1.0) * self.boost;
-        let bodies: Vec<_> = self.balls.iter().map(|b| b.body).collect();
-        for body in &bodies {
-            if let Some(rb) = self.bodies.get_mut(*body) {
+        let target = (self.ball_speed + feat.rms) * self.boost;
+        for ball in &self.balls {
+            if let Some(rb) = self.bodies.get_mut(ball.body) {
                 let mut v = rb.linvel();
+                // The waveform itself can rise faster than a small ball
+                // during a transient. Sweep it back onto the playing side.
+                let pos = rb.translation();
+                let u = (pos.x / AW).clamp(0., 1.) * (WAVE_PTS - 1) as f32;
+                let i = (u as usize).min(WAVE_PTS - 2);
+                let floor =
+                    self.paddle_y[i] + (u - i as f32) * (self.paddle_y[i + 1] - self.paddle_y[i]);
+                if pos.y < floor {
+                    rb.set_translation(Vector::new(pos.x, floor + BALL_R * self.ball_size), true);
+                    v.y = v.y.abs();
+                    self.paddle_flash = 1.;
+                }
                 let sp = (v.x * v.x + v.y * v.y).sqrt();
                 if sp > 1e-3 {
                     v *= target / sp;
@@ -592,6 +710,18 @@ impl Mode for Breakout {
             }
         }
 
+        // Time-stamped ball trails retain the same duration across frame rates.
+        if self.trails.back().is_some_and(|s| s.0 > ctx.time) {
+            self.trails.clear();
+        }
+        while self.trails.front().is_some_and(|s| s.0 < ctx.time - 0.29) {
+            self.trails.pop_front();
+        }
+        for (i, b) in self.balls.iter().enumerate() {
+            let pos = self.bodies[b.body].translation();
+            self.trails.push_back((ctx.time, i, vec2(pos.x, pos.y)));
+        }
+
         // 7) Shards + brick pop animation.
         for s in &mut self.shards {
             s.x += s.vx * dt;
@@ -608,72 +738,154 @@ impl Mode for Breakout {
     }
 
     fn draw(&self, ctx: &FrameCtx) {
+        clear_background(ink());
         let v = View::fit_world(AW, AH);
         let feat = ctx.feat;
 
-        // Dust: two loose vertical drifts (not a band, not a grid), lit by treble.
-        for i in 0..20 {
-            let near = hash01(i * 7) < 0.7; // ~3:1 density between the drifts
-            let (cx, cy) = if near { (AW * 0.28, AH * 0.55) } else { (AW * 0.70, AH * 0.35) };
-            let x = cx + (hash01(i * 3 + 1) - 0.5) * 3.2;
-            let y = cy + (hash01(i * 3 + 2) - 0.5) * 4.6; // taller spread than wide
-            let tw = 0.5 + 0.5 * (ctx.time * (0.6 + hash01(i) * 2.0) + i as f32).sin();
-            let a = (0.03 + 0.10 * feat.treble) * tw;
-            v.circle(x, y, 0.025, with_alpha(mix(teal(), spec(), 0.4), a));
-        }
-
-        // Frame rails.
-        let rail = mix(slate(), teal_deep(), 0.4);
-        v.rect(-0.08, AH, 0.08, AH, rail);
-        v.rect(AW, AH, 0.08, AH, rail);
-        v.rect(-0.08, AH + 0.08, AW + 0.16, 0.08, rail);
-
-        // Bricks: a lit cool wall. Loud bands brighten toward cream, never amber.
+        let mut mesh = Mesh {
+            vertices: Vec::with_capacity(2048),
+            indices: Vec::with_capacity(3072),
+            texture: None,
+        };
+        let plate = [Vec2::ZERO, vec2(AW, 0.), vec2(AW, AH), vec2(0., AH)];
+        quad(&mut mesh, &v, plate, plate, vec4(2., 0., 0., 0.), WHITE);
+        let cool = teal();
+        let deep = teal_deep();
+        let warm = amber();
         for b in &self.bricks {
             if b.anim < 0.02 {
                 continue;
             }
-            let e = feat.bands[b.band];
-            // Resolve the brick color from the LIVE theme so a switch re-skins it.
-            let c = mix(mix(teal_deep(), teal(), b.shade), spec(), (e * 0.4).min(0.45));
-            let (hw, hh) = (b.hw * b.anim, b.hh * b.anim);
-            let (x, y_top, w, h) = (b.x - hw, b.y + hh, hw * 2.0, hh * 2.0);
-            v.rect(x, y_top, w, h, c);
-            v.rect(x, y_top, w, h * 0.22, mix(c, spec(), 0.18)); // slim top bevel
+            let energy = feat.bands[b.band].clamp(0., 1.);
+            let paint = mix(deep, cool, b.shade);
+            let lit = mix(paint, warm, 0.72 * energy.powi(3));
+            let c = mix(lit, spec(), 1. - b.anim);
+            surface(
+                &mut mesh,
+                &v,
+                vec2(b.x, b.y),
+                vec2(b.hw, b.hh) * b.anim,
+                0.,
+                energy,
+                c,
+            );
         }
-
         for s in &self.shards {
-            let a = (s.life / 0.6).clamp(0.0, 1.0);
-            v.rect(s.x, s.y, s.w * a, s.w * a, with_alpha(s.color, a));
+            let a = (s.life / 0.6).clamp(0., 1.);
+            surface(
+                &mut mesh,
+                &v,
+                vec2(s.x, s.y),
+                vec2(0.51, 0.29) * s.w * a,
+                0.,
+                a,
+                with_alpha(s.color, a),
+            );
         }
-
-        // (The ball's trail is now the feedback buffer's job — see postfx.)
-
-        // Waveform paddle: one crisp teal crest over a thin shadow and a short
-        // under-band. Flash/beat tints it warm. No stacked glow.
-        let flash = self.paddle_flash;
-        let crest = mix(teal(), amber(), (flash * 0.7).min(0.7));
-        let band = with_alpha(teal(), 0.13 + flash * 0.05);
-        for i in 1..self.paddle_world.len() {
-            let (x0, y0) = self.paddle_world[i - 1];
-            let (x1, y1) = self.paddle_world[i];
-            let a = v.xy(x0, y0);
-            let b = v.xy(x1, y1);
-            // Fill the whole body from the crest down to the floor — a bold,
-            // solid waveform rather than a thin line.
-            let cc = v.xy(x1, 0.0);
-            let dd = v.xy(x0, 0.0);
-            draw_triangle(a.into(), b.into(), cc.into(), band);
-            draw_triangle(a.into(), cc.into(), dd.into(), band);
-            v.line(x0, y0 - 0.04, x1, y1 - 0.04, 2.5, with_alpha(slate(), 0.85));
-            v.line(x0, y0, x1, y1, 4.0 + flash * 1.5, crest);
+        for pair in self.paddle_world.windows(2) {
+            let (x0, y0) = pair[0];
+            let (x1, y1) = pair[1];
+            let p = [vec2(x0, 0.), vec2(x1, 0.), vec2(x1, y1), vec2(x0, y0)];
+            let uv = [vec2(x0, y0), vec2(x1, y1), vec2(x1, 0.), vec2(x0, 0.)];
+            quad(&mut mesh, &v, p, uv, vec4(3., 0., 0., 0.), WHITE);
         }
+        COURT.with(|slot| {
+            let mut cell = slot.borrow_mut();
+            let mat = cell.get_or_insert_with(court_shader);
+            gl_use_material(mat);
+            for (name, c) in [("Cool", cool), ("Deep", deep), ("Warm", warm)] {
+                mat.set_uniform(name, vec3(c.r, c.g, c.b));
+            }
+            mat.set_uniform(
+                "Scene",
+                vec4(ctx.time, feat.bass, self.paddle_flash, 1. / v.s(1.)),
+            );
+            draw_mesh(&mesh);
+            gl_use_default_material();
+        });
 
-        // Balls: FLAT solid amber discs — no glow halo, no white highlight.
+        // Ribbon and fine highlight follow the exact physics samples.
+        for p in self.paddle_world.windows(2) {
+            let (x, y) = p[0];
+            let (u, w) = p[1];
+            let crest = mix(cool, warm, self.paddle_flash * 0.75);
+            v.line(x, y, u, w, v.s(0.062), crest);
+            v.line(x, y, u, w, v.s(0.023).max(1.), mix(crest, spec(), 0.82));
+        }
         let r = BALL_R * self.ball_size;
-        for b in &self.balls {
-            let pos = self.bodies[b.body].translation();
-            v.circle(pos.x, pos.y, r, amber());
+        let mut last: [Option<(Vec2, f32)>; 6] = [None; 6];
+        for &(time, i, p) in &self.trails {
+            let k = (1. - (ctx.time - time) / 0.29).clamp(0., 1.);
+            if let Some((q, prev)) = last[i] {
+                let axis = p - q;
+                if axis.length_squared() < 1. && axis.length_squared() > 1.0e-9 {
+                    let n = vec2(-axis.y, axis.x).normalize() * r * 0.81;
+                    let color = with_alpha(warm, k * k * 0.74);
+                    let xy = |p: Vec2| Vec2::from(v.xy(p.x, p.y));
+                    let a = xy(q + n * prev);
+                    let b = xy(q - n * prev);
+                    let c = xy(p - n * k);
+                    let d = xy(p + n * k);
+                    draw_triangle(a, b, c, color);
+                    draw_triangle(c, d, a, color);
+                }
+            }
+            last[i] = Some((p, k));
         }
+        mesh.vertices.clear();
+        mesh.indices.clear();
+        for ball in &self.balls {
+            let pos = self.bodies[ball.body].translation();
+            let p = vec2(pos.x, pos.y);
+            surface(
+                &mut mesh,
+                &v,
+                p,
+                Vec2::splat(r),
+                1.,
+                feat.bass,
+                mix(warm, amber_glow(), 0.45),
+            );
+        }
+        COURT.with(|slot| {
+            let cell = slot.borrow();
+            gl_use_material(cell.as_ref().unwrap());
+            draw_mesh(&mesh);
+            gl_use_default_material();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_serve_after_seek_drops_trails_and_resamples_wave() {
+        let mut track = crate::modes::course::test_track();
+        let mut game = Breakout::new();
+        let feat = crate::analysis::Features::default();
+        for (i, s) in track.pcm.iter_mut().enumerate() {
+            *s = 0.3 * (std::f32::consts::TAU * 91. * i as f32 / track.sr as f32).sin();
+        }
+        game.reset(&track);
+        let first = FrameCtx {
+            wave: &[],
+            feat: &feat,
+            track: &track,
+            time: 0.,
+            dt: 1. / 60.,
+        };
+        game.update(&first);
+        game.reset(&track);
+        assert!(game.trails.is_empty());
+        assert_eq!(game.paddle_buf.len(), 720);
+        let middle = FrameCtx { time: 12., ..first };
+        game.update(&middle);
+        assert!(game.paddle_y.iter().any(|&y| y > PADDLE_BASE_Y + 0.01));
+        let body = game.balls[0].body;
+        let before = game.bodies[body].translation();
+        game.update(&FrameCtx { dt: 0., ..middle });
+        assert_eq!(before, game.bodies[body].translation());
     }
 }

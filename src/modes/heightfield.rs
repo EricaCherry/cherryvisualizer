@@ -25,7 +25,11 @@ impl HeightField {
         for _ in 0..ROWS {
             rows.push_back([0.0; COLS]);
         }
-        HeightField { rows, cur: [0.0; COLS], scroll: 0.0 }
+        HeightField {
+            rows,
+            cur: [0.0; COLS],
+            scroll: 0.0,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -85,7 +89,13 @@ impl HeightField {
     /// Build the lit heightmap mesh (per-vertex world normals + scrolling UVs).
     /// The mesh spans `terrain_w` wide and recedes from `near` over `depth`, with
     /// energy scaled to `height`. Bind a material around the returned mesh.
-    pub fn build_mesh(&self, terrain_w: f32, near: f32, depth: f32, height: f32) -> (Vec<Vertex>, Vec<u16>) {
+    pub fn build_mesh(
+        &self,
+        terrain_w: f32,
+        near: f32,
+        depth: f32,
+        height: f32,
+    ) -> (Vec<Vertex>, Vec<u16>) {
         let rs = depth / ROWS as f32;
         let mut verts: Vec<Vertex> = Vec::with_capacity(ROWS * COLS);
         let mut idx: Vec<u16> = Vec::with_capacity((ROWS - 1) * (COLS - 1) * 6);
@@ -112,20 +122,7 @@ impl HeightField {
                 idx.extend_from_slice(&[a, b, c, a, c, d]);
             }
         }
-        let mut nrm = vec![Vec3::ZERO; verts.len()];
-        let mut ti = 0;
-        while ti + 2 < idx.len() {
-            let (ia, ib, ic) = (idx[ti] as usize, idx[ti + 1] as usize, idx[ti + 2] as usize);
-            let fnv = (verts[ib].position - verts[ia].position).cross(verts[ic].position - verts[ia].position);
-            nrm[ia] += fnv;
-            nrm[ib] += fnv;
-            nrm[ic] += fnv;
-            ti += 3;
-        }
-        for (v, n) in verts.iter_mut().zip(nrm) {
-            let u = n.normalize_or_zero();
-            v.normal = vec4(u.x, u.y, u.z, 0.0);
-        }
+        crate::material3d::accumulate_normals(&mut verts, &idx);
         (verts, idx)
     }
 }

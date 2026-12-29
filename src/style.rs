@@ -1,4 +1,4 @@
-//! The shared visual language — art direction "Dusk Encom", now theme-driven.
+//! The shared visual language — art direction "Cherry Ice", now theme-driven.
 //!
 //! Color is mapped to ENERGY (never to element index, the rainbow-HSL tell):
 //! quiet sits in a cool body family, loud lights up one warm hero, over a graded
@@ -81,17 +81,34 @@ pub fn from_colors(cols: &[Color]) -> Palette {
     // an all-bright palette still reads as a dark-room visualizer.
     let dark = |c: Color, target: f32| darken(c, (target / lum(c).max(0.02)).min(1.0));
     let ink = dark(c[0], 0.05);
-    let slate = if n >= 2 { dark(c[1], 0.085) } else { lighten(ink, 0.12) };
+    let slate = if n >= 2 {
+        dark(c[1], 0.085)
+    } else {
+        lighten(ink, 0.12)
+    };
     let bright = c[n - 1];
     let spec = mix(bright, Color::new(0.96, 0.93, 0.84, 1.0), 0.30); // lifted, never clinical white
 
     let lo = 2usize.min(n - 1);
     let hi = n.saturating_sub(1).max(lo);
-    let mids: Vec<Color> = if hi > lo { c[lo..hi].to_vec() } else { c.clone() };
+    let mids: Vec<Color> = if hi > lo {
+        c[lo..hi].to_vec()
+    } else {
+        c.clone()
+    };
 
-    let coolest = *mids.iter().min_by(|a, b| warmth(**a).total_cmp(&warmth(**b))).unwrap();
-    let warmest = *mids.iter().max_by(|a, b| warmth(**a).total_cmp(&warmth(**b))).unwrap();
-    let cool_lo = *mids.iter().min_by(|a, b| (warmth(**a) + lum(**a)).total_cmp(&(warmth(**b) + lum(**b)))).unwrap();
+    let coolest = *mids
+        .iter()
+        .min_by(|a, b| warmth(**a).total_cmp(&warmth(**b)))
+        .unwrap();
+    let warmest = *mids
+        .iter()
+        .max_by(|a, b| warmth(**a).total_cmp(&warmth(**b)))
+        .unwrap();
+    let cool_lo = *mids
+        .iter()
+        .min_by(|a, b| (warmth(**a) + lum(**a)).total_cmp(&(warmth(**b) + lum(**b))))
+        .unwrap();
 
     // Cool BODY (teal_deep darker than teal). If the palette is all-warm, derive
     // a cool body by blending the ground toward teal.
@@ -100,7 +117,11 @@ pub fn from_colors(cols: &[Color]) -> Palette {
         (darken(synth, 0.7), synth)
     } else {
         let a = darken(cool_lo, 0.62);
-        let b = if lum(coolest) > lum(a) + 0.05 { coolest } else { lighten(coolest, 0.25) };
+        let b = if lum(coolest) > lum(a) + 0.05 {
+            coolest
+        } else {
+            lighten(coolest, 0.25)
+        };
         (a, b)
     };
 
@@ -108,15 +129,34 @@ pub fn from_colors(cols: &[Color]) -> Palette {
     // derive amber from the brightest pushed warm.
     let warm = *mids
         .iter()
-        .max_by(|a, b| (warmth(**a) * 0.6 + sat(**a) * 0.4).total_cmp(&(warmth(**b) * 0.6 + sat(**b) * 0.4)))
+        .max_by(|a, b| {
+            (warmth(**a) * 0.6 + sat(**a) * 0.4).total_cmp(&(warmth(**b) * 0.6 + sat(**b) * 0.4))
+        })
         .unwrap_or(&warmest);
-    let amber = if warmth(warm) < 0.05 { mix(bright, Color::new(0.88, 0.55, 0.25, 1.0), 0.55) } else { warm };
+    let amber = if warmth(warm) < 0.05 {
+        mix(bright, Color::new(0.88, 0.55, 0.25, 1.0), 0.55)
+    } else {
+        warm
+    };
     let amber_glow = lighten(amber, 0.28);
 
-    let warm_dark = mids.iter().filter(|x| warmth(**x) > 0.1).min_by(|a, b| lum(**a).total_cmp(&lum(**b))).copied();
+    let warm_dark = mids
+        .iter()
+        .filter(|x| warmth(**x) > 0.1)
+        .min_by(|a, b| lum(**a).total_cmp(&lum(**b)))
+        .copied();
     let ember_shadow = darken(warm_dark.unwrap_or(mix(ink, amber, 0.35)), 0.7);
 
-    Palette { ink, slate, teal_deep, teal, amber, amber_glow, spec, ember_shadow }
+    Palette {
+        ink,
+        slate,
+        teal_deep,
+        teal,
+        amber,
+        amber_glow,
+        spec,
+        ember_shadow,
+    }
 }
 
 /// Build a full palette from four hand-set anchors (used by the Custom theme).
@@ -134,16 +174,16 @@ pub fn palette_from_anchors(ink: Color, body: Color, hero: Color, spec: Color) -
 }
 
 /// The house palette — hand-tuned, the default theme.
-fn dusk_encom() -> Palette {
+fn cherry_ice() -> Palette {
     Palette {
-        ink: rgb(0x0b1014),
-        slate: rgb(0x11181d),
-        teal_deep: rgb(0x16323a),
-        teal: rgb(0x3f9aa0),
-        amber: rgb(0xe08a3c),
-        amber_glow: rgb(0xf2b46a),
-        spec: rgb(0xece3cf),
-        ember_shadow: rgb(0x1a120c),
+        ink: rgb(0x070818),
+        slate: rgb(0x131432),
+        teal_deep: rgb(0x35458b),
+        teal: rgb(0x49dcff),
+        amber: rgb(0xff446d),
+        amber_glow: rgb(0xff966a),
+        spec: rgb(0xfff4e8),
+        ember_shadow: rgb(0x45152d),
     }
 }
 
@@ -181,7 +221,7 @@ const LOSPEC: &[(&str, &[u32])] = &[
 
 thread_local! {
     static BASE: RefCell<Option<Vec<(&'static str, Palette)>>> = const { RefCell::new(None) };
-    static ACTIVE: RefCell<Palette> = RefCell::new(dusk_encom());
+    static ACTIVE: RefCell<Palette> = RefCell::new(cherry_ice());
     static THEME_IDX: Cell<usize> = const { Cell::new(0) };
     static CUSTOM: RefCell<Option<Palette>> = const { RefCell::new(None) };
 }
@@ -190,7 +230,7 @@ thread_local! {
 fn base_themes() -> Vec<(&'static str, Palette)> {
     BASE.with(|b| {
         if b.borrow().is_none() {
-            let mut v: Vec<(&'static str, Palette)> = vec![("Dusk Encom", dusk_encom())];
+            let mut v: Vec<(&'static str, Palette)> = vec![("Cherry Ice", cherry_ice())];
             for (name, hexes) in LOSPEC {
                 let cols: Vec<Color> = hexes.iter().map(|&h| rgb(h)).collect();
                 v.push((name, from_colors(&cols)));
@@ -223,7 +263,7 @@ pub fn active() -> Palette {
 }
 
 pub fn custom_palette() -> Palette {
-    CUSTOM.with(|c| c.borrow().unwrap_or_else(dusk_encom))
+    CUSTOM.with(|c| c.borrow().unwrap_or_else(cherry_ice))
 }
 
 /// Set the editable Custom palette (does not re-activate it).
@@ -237,7 +277,11 @@ pub fn set_theme(i: usize) {
     let base = base_themes();
     let custom_idx = base.len();
     let i = i.min(custom_idx);
-    let pal = if i == custom_idx { custom_palette() } else { base[i].1 };
+    let pal = if i == custom_idx {
+        custom_palette()
+    } else {
+        base[i].1
+    };
     ACTIVE.with(|c| *c.borrow_mut() = pal);
     THEME_IDX.with(|c| c.set(i));
     invalidate_baked();
@@ -270,7 +314,12 @@ pub fn spec() -> Color {
 
 pub fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
-    Color::new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t)
+    Color::new(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t,
+    )
 }
 
 pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
@@ -299,7 +348,9 @@ pub fn grade(t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
     let p = active();
     let mut c = mix(p.teal_deep, p.teal, smoothstep(0.0, 0.55, t));
-    c = mix(c, p.amber, smoothstep(0.55, 0.90, t));
+    let iris = mix(p.teal_deep, p.amber, 0.42);
+    c = mix(c, lighten(iris, 0.27), smoothstep(0.55, 0.72, t));
+    c = mix(c, p.amber, smoothstep(0.72, 0.88, t));
     c = mix(c, p.spec, smoothstep(0.90, 1.0, t));
     c
 }
@@ -351,7 +402,16 @@ fn backdrop_tex() -> Texture2D {
 pub fn backdrop_blend(alpha: f32) {
     let tex = backdrop_tex();
     let (w, h) = (view::screen_w(), view::screen_h());
-    draw_texture_ex(&tex, 0.0, 0.0, with_alpha(WHITE, alpha), DrawTextureParams { dest_size: Some(vec2(w, h)), ..Default::default() });
+    draw_texture_ex(
+        &tex,
+        0.0,
+        0.0,
+        with_alpha(WHITE, alpha),
+        DrawTextureParams {
+            dest_size: Some(vec2(w, h)),
+            ..Default::default()
+        },
+    );
 }
 
 /// The shared finish: just a soft vignette to frame the dark. Called last in the
@@ -364,7 +424,16 @@ pub fn finish() {
         }
         c.borrow().as_ref().unwrap().clone()
     });
-    draw_texture_ex(&vig, 0.0, 0.0, WHITE, DrawTextureParams { dest_size: Some(vec2(w, h)), ..Default::default() });
+    draw_texture_ex(
+        &vig,
+        0.0,
+        0.0,
+        WHITE,
+        DrawTextureParams {
+            dest_size: Some(vec2(w, h)),
+            ..Default::default()
+        },
+    );
 }
 
 fn build_backdrop() -> Texture2D {
@@ -379,7 +448,9 @@ fn build_backdrop() -> Texture2D {
             let dx = x as f32 / w as f32 - 0.36;
             let dy = y as f32 / h as f32 - 0.32;
             let d = (dx * dx + dy * dy).sqrt();
-            let pool = (1.0 - smoothstep(0.0, 0.5, d)) * 0.06;
+            let pool = (1.0 - smoothstep(0.0, 0.62, d)) * 0.29;
+            let warm = (-8.0 * ((dx - 0.43).powi(2) + (dy - 0.45).powi(2))).exp();
+            let base = mix(base, p.ember_shadow, warm * 0.42);
             img.set_pixel(x as u32, y as u32, mix(base, p.teal_deep, pool));
         }
     }
@@ -412,4 +483,3 @@ fn build_vignette() -> Texture2D {
     tex.set_filter(FilterMode::Linear);
     tex
 }
-

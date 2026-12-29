@@ -1,26 +1,18 @@
-//! Spectrum — frequency bars, art-directed.
-//!
-//! 32 log-spaced bands rise from an off-center baseline with peak-hold caps
-//! that fall under gravity. Color is mapped to ENERGY, not band index: the
-//! whole bank sits in one cool teal family separated by brightness, and only
-//! the single loudest band tips warm (amber cap + cream tip) as the one hero.
-//! Bar widths are log-weighted and jittered so it reads as designed, not as a
-//! mechanical comb.
-
+//! Calibrated logarithmic bars with falling peak markers and a reflected floor.
 use macroquad::prelude::*;
 
 use crate::analysis::N_BANDS;
 use crate::modes::{FrameCtx, Mode, Param};
-use crate::style::{grade, hash01, teal_deep, with_alpha};
+use crate::style::{grade, spec, teal, teal_deep, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 pub struct Spectrum {
     heights: [f32; N_BANDS],
     caps: [f32; N_BANDS],
     cap_vel: [f32; N_BANDS],
     flash: f32,
-    gap: f32,    // cosmetic bar spacing (audioMotion barSpace)
+    gap: f32,    // cosmetic bar spacing
     height: f32, // cosmetic display scale on the bar height
 }
 
@@ -43,11 +35,7 @@ impl Mode for Spectrum {
     }
 
     fn about(&self) -> &'static str {
-        "Frequency bars graded by energy — a cool field with one warm hero band."
-    }
-
-    fn trail(&self) -> f32 {
-        0.10
+        "Logarithmic frequency bands with peak hold and a reflected floor."
     }
 
     fn params(&self) -> Vec<Param> {
@@ -76,9 +64,10 @@ impl Mode for Spectrum {
         let dt = ctx.dt;
         self.flash = (self.flash - dt * 3.0).max(0.0);
         if let Some(s) = ctx.feat.beat
-            && s > 1.8 {
-                self.flash = self.flash.max((s * 0.22).min(0.6));
-            }
+            && s > 1.8
+        {
+            self.flash = self.flash.max((s * 0.22).min(0.6));
+        }
         // Bars track the analysis bands DIRECTLY — the single smoothing already
         // happened once in analysis.rs (the AnalyserNode EMA). No second EMA.
         for i in 0..N_BANDS {
@@ -94,45 +83,56 @@ impl Mode for Spectrum {
         }
     }
 
-    fn draw(&self, _ctx: &FrameCtx) {
+    fn draw(&self, ctx: &FrameCtx) {
         let v = View::fit_world(AW, AH);
         if self.flash > 0.001 {
             v.rect(0.0, AH, AW, AH, with_alpha(teal_deep(), self.flash * 0.05));
         }
 
-        let base = AH * 0.42; // off-center baseline -> asymmetric negative space
-        let max_h = AH * 0.50 * self.height;
-        let margin = 0.35;
-        let usable = AW - margin * 2.0;
-        // Log-ish bar widths (wider lows, narrower highs) instead of 32 clones.
-        let weight = |i: usize| 1.0 - 0.5 * (i as f32 / N_BANDS as f32);
-        let wsum: f32 = (0..N_BANDS).map(weight).sum();
-        let gap = self.gap.clamp(0.0, 0.6);
-
-        let mut x = margin;
+        let base = 1.66;
+        let max_h = 6.4 * self.height;
+        let margin = 0.78;
+        let slot = (AW - margin * 2.) / N_BANDS as f32;
+        for j in 0..=4 {
+            let y = base + j as f32 * 1.60;
+            v.line(margin, y, AW - margin, y, 1., with_alpha(teal(), 0.11));
+        }
+        let top = (ctx.track.sr as f32 * 0.5).min(20000.);
+        for hz in [
+            25., 50., 100., 250., 500., 1000., 2000., 5000., 10000., 16000.,
+        ] {
+            if hz > top {
+                continue;
+            }
+            let x = margin + (hz / 20.0_f32).ln() / (top / 20.).ln() * (AW - 2. * margin);
+            let label = if hz < 1000. {
+                format!("{hz:.0}")
+            } else {
+                format!("{:.0}k", hz / 1000.)
+            };
+            v.label(x, 0.48, &label, 0.205, with_alpha(spec(), 0.75));
+            v.line(x, base - 0.06, x, base - 0.19, 1., with_alpha(spec(), 0.4));
+        }
         for i in 0..N_BANDS {
             let e = self.heights[i];
-            let slot = weight(i) / wsum * usable;
-            let jw = 1.0 + (hash01(i as i32 * 7 + 1) - 0.5) * 0.30; // width ±15%
-            let bw = (slot * (1.0 - gap) * jw).max(0.04);
-            let bx = x + (slot - bw) * 0.5;
-            let by = base + (hash01(i as i32 * 13 + 3) - 0.5) * 0.05 * AH; // baseline jitter
-            let h = (e * max_h).clamp(0.012, AH - base - 0.3); // stay on-screen
-
-            // Every bar is coloured by its OWN level (energy = colour): quiet teal,
-            // loud warms to amber — a consistent gradient, no special "hero" bar.
-            let c = grade(0.12 + e * 0.82);
-            let a = 0.4 + 0.6 * e;
-            // Flat bar — no underglow, no white tip.
-            v.rect(bx, by + h, bw, h, with_alpha(c, a));
-
-            // Peak-hold cap, same colour family (no amber dot).
-            if e > 0.02 {
-                let cap = self.caps[i] * max_h;
-                v.rect(bx, by + cap + 0.08, bw, 0.05, with_alpha(grade(0.12 + self.caps[i] * 0.82), 0.7));
+            let w = slot * (1. - self.gap);
+            let x = margin + slot * (i as f32 + 0.5) - w * 0.5;
+            let h = (e * max_h).clamp(0.035, 6.74);
+            let tint = grade(0.38 + e * 0.57);
+            v.ramp(x, base + h, w, h, tint, teal_deep());
+            v.ramp(
+                x,
+                base - 0.06,
+                w,
+                0.85 * e,
+                with_alpha(tint, 0.42),
+                with_alpha(tint, 0.),
+            );
+            v.rect(x, base + h, w, 0.025, with_alpha(spec(), 0.35 + e * 0.3));
+            if self.caps[i] > 0.02 {
+                let cap = (self.caps[i] * max_h).min(6.74);
+                v.rect(x, base + cap + 0.10, w, 0.032, with_alpha(spec(), 0.82));
             }
-
-            x += slot;
         }
     }
 }

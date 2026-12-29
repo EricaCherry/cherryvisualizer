@@ -1,11 +1,5 @@
-//! Playback and the master clock.
-//!
-//! The clock is a plain dt accumulator (`pos`), reset to 0 on load/restart and
-//! frozen while paused. rodio is used only to make sound — a FRESH player is
-//! created per track so playback always starts clean (rodio's `get_pos` is
-//! per-player state and does not reset across `stop`/`append`, which is exactly
-//! the trap that froze track-switching before). The visual clock being our own
-//! monotonic value means load, restart, pause and loop are all exact.
+//! Live playback follows the current player. Silent captures use the requested
+//! fixed step, and a machine without an audio device uses elapsed time.
 
 use crate::track::Track;
 use std::num::NonZero;
@@ -31,10 +25,19 @@ impl AudioEngine {
     /// `audible = false` skips the audio device (headless `--shot` captures).
     pub fn new(audible: bool) -> Self {
         let sound = if audible { open_sound() } else { None };
-        let mut engine =
-            AudioEngine { track: Track::synth_demo(), sound, pos: 0.0, paused: false, volume: 0.85 };
+        let mut engine = AudioEngine {
+            track: Track::synth_demo(),
+            sound,
+            pos: 0.0,
+            paused: audible,
+            volume: 0.85,
+        };
         engine.start_playback();
         engine
+    }
+
+    pub fn available(&self) -> bool {
+        self.sound.is_some()
     }
 
     pub fn volume(&self) -> f32 {
@@ -52,8 +55,14 @@ impl AudioEngine {
     pub fn seek(&mut self, t: f32) {
         let t = t.clamp(0.0, self.duration());
         self.pos = t;
-        if let Some(s) = &self.sound {
-            let _ = s.player.try_seek(std::time::Duration::from_secs_f32(t));
+        let pos = std::time::Duration::from_secs_f32(t);
+        if let Some(s) = &self.sound
+            && (s.player.empty() || s.player.try_seek(pos).is_err())
+        {
+            self.start_playback();
+            if let Some(s) = &self.sound {
+                let _ = s.player.try_seek(pos);
+            }
         }
     }
 
@@ -78,7 +87,22 @@ impl AudioEngine {
         if self.paused {
             return;
         }
-        self.pos += dt;
+        if let Some(sound) = &self.sound {
+            // Fresh Player on each load/loop. Its cursor follows the samples
+            // even across a stalled frame, and updates in ~5 ms increments.
+            if !sound.player.empty() {
+                self.pos = sound
+                    .player
+                    .get_pos()
+                    .as_secs_f32()
+                    .max(self.pos)
+                    .min(self.duration());
+                return;
+            }
+            self.pos = self.duration();
+        } else {
+            self.pos += dt;
+        }
         if self.pos >= self.track.duration() {
             self.pos = 0.0;
             self.start_playback();
@@ -124,16 +148,16 @@ impl AudioEngine {
 
     /// (Re)start audio output for the current track with a fresh player.
     fn start_playback(&mut self) {
-        let source = mono_source(&self.track);
         if let Some(s) = self.sound.as_mut() {
             // A brand-new player guarantees a clean, playing state; assigning it
             // drops the previous player, which stops its audio.
             let player = rodio::Player::connect_new(s.out.mixer());
             player.set_volume(self.volume);
-            player.append(source);
+
             if self.paused {
                 player.pause();
             }
+            player.append(playback_source(&self.track));
             s.player = player;
         }
     }
@@ -145,10 +169,11 @@ fn open_sound() -> Option<Sound> {
     Some(Sound { out, player })
 }
 
-fn mono_source(track: &Track) -> rodio::buffer::SamplesBuffer {
+fn playback_source(track: &Track) -> rodio::buffer::SamplesBuffer {
+    let (samples, channels) = track.output();
     rodio::buffer::SamplesBuffer::new(
-        NonZero::new(1u16).unwrap(),
+        NonZero::new(channels).unwrap(),
         NonZero::new(track.sr).unwrap(),
-        track.pcm.clone(),
+        samples.to_vec(),
     )
 }

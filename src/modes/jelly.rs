@@ -26,7 +26,13 @@ pub struct Jelly {
 
 impl Jelly {
     pub fn new() -> Self {
-        Jelly { stroke: 0.0, glow: 0.0, bob: 0.0, tentacles: 9.0, sway: 1.0 }
+        Jelly {
+            stroke: 0.0,
+            glow: 0.0,
+            bob: 0.0,
+            tentacles: 9.0,
+            sway: 1.0,
+        }
     }
 }
 
@@ -68,9 +74,10 @@ impl Mode for Jelly {
         self.bob += ctx.dt * 0.5;
         self.glow = (self.glow - ctx.dt * 2.2).max(0.0);
         if let Some(s) = ctx.feat.beat
-            && s > 1.5 {
-                self.glow = (self.glow + s * 0.25).min(1.0);
-            }
+            && s > 1.5
+        {
+            self.glow = (self.glow + s * 0.25).min(1.0);
+        }
     }
 
     fn draw(&self, ctx: &FrameCtx) {
@@ -81,31 +88,20 @@ impl Mode for Jelly {
         view::apply_screen_camera();
         clear_background(style::ink());
         let (sw, sh) = (view::screen_w(), view::screen_h());
-        let strips = 14;
-        for i in 0..strips {
-            let f = i as f32 / strips as f32;
-            // Brighter toward the surface (top), ink in the deep.
-            draw_rectangle(0.0, sh * f, sw, sh / strips as f32 + 1.0, mix(mix(DEEP, teal_deep(), 0.5), style::ink(), f));
-        }
-        // God-ray shafts from the surface, breathing with the mids.
-        for i in 0..4 {
-            let x0 = sw * (0.18 + 0.22 * i as f32) + (t * 4.0 + i as f32 * 40.0).sin() * sw * 0.01;
-            let wtop = sw * (0.035 + 0.012 * hash01(i * 13));
-            let a = (0.045 + 0.05 * feat.mid) * (0.6 + 0.4 * (t * 0.3 + i as f32 * 1.7).sin());
-            draw_triangle(
-                vec2(x0, 0.0),
-                vec2(x0 + wtop, 0.0),
-                vec2(x0 + sw * 0.06, sh * 0.85),
-                with_alpha(mix(teal(), spec(), 0.3), a),
-            );
-        }
+        crate::atmosphere::draw(crate::atmosphere::Scene::Sea, ctx, vec4(0., 0., 0., 0.));
         // Drifting motes (marine snow), twinkling on treble.
         let mote_px = (sh / 760.0 * 2.0).max(1.5);
         for i in 0..44 {
             let x = (hash01(i * 3 + 1) + t * 0.004 * (1.0 + hash01(i * 5))).fract() * sw;
             let y = (hash01(i * 3 + 2) + t * 0.010 * (1.0 + hash01(i) * 2.0)).fract() * sh;
             let tw = 0.5 + 0.5 * ((t * (1.0 + hash01(i) * 2.0) + i as f32).sin());
-            draw_rectangle(x, y, mote_px, mote_px, with_alpha(spec(), (0.04 + 0.22 * feat.treble) * tw));
+            draw_rectangle(
+                x,
+                y,
+                mote_px,
+                mote_px,
+                with_alpha(spec(), (0.04 + 0.22 * feat.treble) * tw),
+            );
         }
 
         // ---- the jellyfish ---------------------------------------------------
@@ -137,19 +133,22 @@ impl Mode for Jelly {
         for ri in 0..=RINGS {
             let k = ri as f32 / RINGS as f32;
             let theta = k * lat_max;
-            let pinch = 1.0 + 0.14 * (self.stroke - k * 2.4).sin() * (0.35 + feat.bass) - squeeze * 0.10 * k;
+            let pinch = 1.0 + 0.14 * (self.stroke - k * 2.4).sin() * (0.35 + feat.bass)
+                - squeeze * 0.10 * k;
             let stretch = 1.0 + squeeze * 0.16; // contracted bell grows taller
             for si in 0..=SECTORS {
                 let lon = si as f32 / SECTORS as f32;
                 let phi = lon * std::f32::consts::TAU;
                 // A gentle skirt undulation — kept subtle; a sharp scallop reads
                 // as serrated teeth on the rim's silhouette.
-                let r = bell_r * pinch * (1.0 + 0.022 * (phi * 5.0 + self.stroke * 0.7).sin() * k * k);
+                let r =
+                    bell_r * pinch * (1.0 + 0.022 * (phi * 5.0 + self.stroke * 0.7).sin() * k * k);
                 let x = center.x + theta.sin() * phi.cos() * r;
                 let y = center.y + theta.cos() * r * stretch;
                 let z = center.z + theta.sin() * phi.sin() * r;
                 // Energy grade: lit from inside on the beat, cool at the skirt.
-                let e = 0.22 + (1.0 - k) * 0.18 + self.glow * 0.5;
+                let vein = (0.5 + 0.5 * (phi * 12. + theta.sin() * 0.7).cos()).powi(5);
+                let e = 0.32 + 0.18 * k + vein * 0.36 + self.glow * 0.19;
                 verts.push(Vertex::new(x, y, z, lon * 3.0, k * 1.5, grade(e.min(0.95))));
             }
         }
@@ -170,33 +169,64 @@ impl Mode for Jelly {
             &material3d::LitParams {
                 cam: cam_pos,
                 light_dir: vec3(0.12, -1.0, -0.25), // sunlight from the surface
-                light_color: { let c = mix(teal(), spec(), 0.55); vec3(c.r, c.g, c.b) * 1.5 },
-                ambient: { let s = teal_deep(); vec3(s.r, s.g, s.b) * 1.6 },
+                light_color: {
+                    let c = mix(teal(), spec(), 0.55);
+                    vec3(c.r, c.g, c.b) * 1.5
+                },
+                ambient: {
+                    let s = teal_deep();
+                    vec3(s.r, s.g, s.b) * 1.6
+                },
                 horizon: mix(DEEP, style::ink(), 0.4),
-                metal: 0.12,
-                rough: 0.8,
+                metal: 0.05,
+                rough: 0.31,
                 tile: vec2(2.0, 1.0),
                 pulse: (self.glow * 0.8 + feat.bass * 0.3).min(1.2),
             },
         );
-        draw_mesh(&Mesh { vertices: verts, indices: idx, texture: None });
+        draw_mesh(&Mesh {
+            vertices: verts,
+            indices: idx,
+            texture: None,
+        });
         material3d::unbind();
 
         // Inner organ — an amber heart hanging low in the bell so it peeks out
         // under the skirt. Concentric translucent shells make it a glow.
         let organ = center + vec3(0.0, -0.30, 0.0);
-        draw_sphere(organ, 0.52 + self.glow * 0.12, None, with_alpha(amber(), 0.12 + self.glow * 0.14));
-        draw_sphere(organ, 0.34 + self.glow * 0.08, None, with_alpha(amber(), 0.26 + self.glow * 0.28));
-        draw_sphere(organ, 0.19, None, with_alpha(mix(amber(), spec(), 0.5), 0.6 + self.glow * 0.35));
+        draw_sphere(
+            organ,
+            0.52 + self.glow * 0.12,
+            None,
+            with_alpha(amber(), 0.12 + self.glow * 0.14),
+        );
+        draw_sphere(
+            organ,
+            0.34 + self.glow * 0.08,
+            None,
+            with_alpha(amber(), 0.26 + self.glow * 0.28),
+        );
+        draw_sphere(
+            organ,
+            0.19,
+            None,
+            with_alpha(mix(amber(), spec(), 0.5), 0.6 + self.glow * 0.35),
+        );
 
         // Tentacles: phase-delayed sway chains hanging from the skirt. Each root
         // is computed with the EXACT bell-rim formula (same pinch, stretch and
         // scallop at k = 1), so the tentacles ride the swim stroke instead of
         // detaching from a rim that has contracted away from them.
         let n_tent = (self.tentacles as usize).clamp(5, 14);
-        let links = 15;
+        let links = 30;
         let stretch = 1.0 + squeeze * 0.16;
-        let pinch_rim = 1.0 + 0.14 * (self.stroke - 2.4).sin() * (0.35 + feat.bass) - squeeze * 0.10;
+        let pinch_rim =
+            1.0 + 0.14 * (self.stroke - 2.4).sin() * (0.35 + feat.bass) - squeeze * 0.10;
+        let mut ribbon = Mesh {
+            vertices: Vec::with_capacity(n_tent * links * 4),
+            indices: Vec::with_capacity(n_tent * links * 6),
+            texture: None,
+        };
         for j in 0..n_tent {
             let phi = j as f32 / n_tent as f32 * std::f32::consts::TAU + 0.2;
             let r_rim = bell_r * pinch_rim * (1.0 + 0.022 * (phi * 5.0 + self.stroke * 0.7).sin());
@@ -217,24 +247,49 @@ impl Mode for Jelly {
                 let drape = (t * 1.35 + kf * 7.8 + jf * std::f32::consts::TAU).sin();
                 let swirl = (t * 0.9 + kf * 5.2 + jf * 9.0).cos();
                 let shiver = (t * 9.0 + k as f32 * 1.7 + j as f32).sin() * feat.treble * 0.05;
-                let dr = drape * amp + shiver;
-                let dtn = swirl * amp * 0.45;
-                let q = p + vec3(rx * dr + tx * dtn, -0.26 - squeeze * 0.03, rz * dr + tz * dtn);
+                let dr = drape * amp * 0.5 + shiver;
+                let dtn = swirl * amp * 0.225;
+                let q = p + vec3(
+                    rx * dr + tx * dtn,
+                    -0.115 - squeeze * 0.015,
+                    rz * dr + tz * dtn,
+                );
                 let a = (1.0 - kf) * 0.8 + 0.15;
-                let c = mix(mix(teal(), spec(), 0.35), grade(0.6), self.glow * (1.0 - kf));
-                draw_line_3d(p, q, with_alpha(c, a));
+                let c = mix(
+                    mix(teal(), spec(), 0.35),
+                    grade(0.6),
+                    self.glow * (1.0 - kf),
+                );
+                let side = vec3(0.024 * (1. - kf) + 0.004, 0., 0.);
+                let base = ribbon.vertices.len() as u16;
+                for pt in [p - side, p + side, q + side, q - side] {
+                    ribbon
+                        .vertices
+                        .push(Vertex::new(pt.x, pt.y, pt.z, 0., 0., with_alpha(c, a)));
+                }
+                ribbon.indices.extend([0, 1, 2, 0, 2, 3].map(|i| i + base));
                 p = q;
             }
         }
+        draw_mesh(&ribbon);
         // Four shorter, brighter oral arms rooted on the organ itself.
         for j in 0..4 {
             let phi = j as f32 / 4.0 * std::f32::consts::TAU + 0.6;
             let mut p = organ + vec3(phi.cos() * 0.20, -0.06, phi.sin() * 0.20);
             for k in 0..9 {
                 let kf = k as f32 / 9.0;
-                let sway = (t * 1.7 + k as f32 * 0.7 + j as f32 * 2.1).sin() * (0.04 + kf * 0.12) * self.sway;
+                let sway = (t * 1.7 + k as f32 * 0.7 + j as f32 * 2.1).sin()
+                    * (0.04 + kf * 0.12)
+                    * self.sway;
                 let q = p + vec3(sway * phi.cos(), -0.24, sway * phi.sin());
-                draw_line_3d(p, q, with_alpha(mix(amber(), spec(), 0.3), (1.0 - kf) * (0.35 + self.glow * 0.4)));
+                draw_line_3d(
+                    p,
+                    q,
+                    with_alpha(
+                        mix(amber(), spec(), 0.3),
+                        (1.0 - kf) * (0.35 + self.glow * 0.4),
+                    ),
+                );
                 p = q;
             }
         }

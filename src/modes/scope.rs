@@ -19,7 +19,7 @@ use macroquad::prelude::*;
 use crate::modes::{FrameCtx, Mode, Param};
 use crate::style::{amber, mix, smoothstep, teal, teal_deep, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 const NPTS: usize = 512;
 
@@ -31,9 +31,9 @@ pub struct Scope {
     /// so "Persistence" spans the same real time at 30 or 60 fps.
     history: VecDeque<Vec<f32>>,
     acc: f32,
-    amp: f32,      // vertical gain
-    time: f32,     // timebase: fraction of the window shown (horizontal zoom)
-    thick: f32,    // line width
+    amp: f32,   // vertical gain
+    time: f32,  // timebase: fraction of the window shown (horizontal zoom)
+    thick: f32, // line width
     persist: usize,
     trigger: bool, // zero-crossing sync
 }
@@ -61,15 +61,13 @@ impl Scope {
             return vec![0.0; NPTS];
         }
         let span = (n as f32 * self.time).clamp(64.0, n as f32 * 0.85) as usize;
-        let mut start = 0usize;
+        let center = (n - span) / 2;
+        let mut start = center;
         if self.trigger {
-            // Scan the head of the window for a rising edge through zero.
-            for i in 1..(n - span).max(1) {
-                if wave[i - 1] < 0.0 && wave[i] >= 0.0 {
-                    start = i;
-                    break;
-                }
-            }
+            start = (1..=n - span)
+                .filter(|&i| wave[i - 1] < 0. && wave[i] >= 0.)
+                .min_by_key(|&i| i.abs_diff(center))
+                .unwrap_or(center);
         }
         let span = span.min(n - start).max(1);
         (0..NPTS)
@@ -137,7 +135,24 @@ impl Mode for Scope {
         let cy = AH * 0.5;
         let amp = self.amp;
 
-        // Faint baseline (zero line).
+        for k in 0..=16 {
+            v.line(k as f32, 0., k as f32, AH, 1., with_alpha(teal(), 0.11));
+        }
+        for k in -4..=4 {
+            v.line(
+                0.,
+                cy + k as f32,
+                AW,
+                cy + k as f32,
+                1.,
+                with_alpha(teal(), 0.11),
+            );
+        }
+        for k in 0..160 {
+            let x = k as f32 * 0.1;
+            let l = if k % 10 == 0 { 0.13 } else { 0.05 };
+            v.line(x, cy - l, x, cy + l, 1., with_alpha(teal(), 0.4));
+        }
         v.line(0.0, cy, AW, cy, 1.0, with_alpha(teal_deep(), 0.22));
 
         let trace = |row: &[f32], width: f32, fade: f32| {
@@ -159,7 +174,9 @@ impl Mode for Scope {
             trace(row, 1.1 * self.thick, age * age * 0.22);
         }
         if self.live.len() == NPTS {
-            trace(&self.live, 2.2 * self.thick, 1.0);
+            trace(&self.live, v.s(0.16) * self.thick, 0.12);
+            trace(&self.live, v.s(0.075) * self.thick, 0.23);
+            trace(&self.live, (v.s(0.033) * self.thick).max(1.1), 1.0);
         }
     }
 }

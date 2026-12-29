@@ -13,7 +13,7 @@ use macroquad::prelude::*;
 use crate::modes::{FrameCtx, Mode, Param};
 use crate::style::{self, amber, mix, smoothstep, teal, teal_deep, with_alpha};
 use crate::track::Track;
-use crate::view::{View, AH, AW};
+use crate::view::{AH, AW, View};
 
 const FAR: f32 = 14.0;
 const NEAR: f32 = 0.18;
@@ -60,7 +60,11 @@ impl Starfield {
         let ang = self.rand() * std::f32::consts::TAU;
         let x = ang.cos() * r * self.spread;
         let y = ang.sin() * r * self.spread;
-        let z = if fresh { NEAR + self.rand() * (FAR - NEAR) } else { FAR };
+        let z = if fresh {
+            NEAR + self.rand() * (FAR - NEAR)
+        } else {
+            FAR
+        };
         Star { x, y, z }
     }
 
@@ -80,9 +84,9 @@ fn project(x: f32, y: f32, z: f32) -> Option<(f32, f32, f32)> {
         return None;
     }
     let f = AW * 0.9 / z;
-    let px = AW * 0.41 + x * f; // well off dead-center -> not a bullseye
-    let py = AH * 0.43 + y * f;
-    let r = (0.15 * (1.0 - z / FAR)).max(0.014);
+    let px = AW * 0.50 + x * f;
+    let py = AH * 0.5 + y * f;
+    let r = (0.070 * (1.0 - z / FAR)).max(0.014);
     Some((px, py, r))
 }
 
@@ -93,10 +97,6 @@ impl Mode for Starfield {
 
     fn about(&self) -> &'static str {
         "Warp through stars; loudness sets the speed and beats punch into hyperspace."
-    }
-
-    fn trail(&self) -> f32 {
-        0.18
     }
 
     fn params(&self) -> Vec<Param> {
@@ -146,9 +146,10 @@ impl Mode for Starfield {
 
     fn draw(&self, ctx: &FrameCtx) {
         let v = View::fit_world(AW, AH);
+        crate::atmosphere::draw(crate::atmosphere::Scene::Space, ctx, vec4(0., 0., 0., 0.));
         // The streak length grows with warp so beats feel like a punch; a small
         // floor keeps a hint of motion even in a still frame.
-        let streak = (0.05 + self.warp * 0.9) * self.speed * ctx.dt;
+        let streak = (0.85 + self.warp * 1.8) * self.speed / 11.;
 
         // The single nearest star is the hero (one glow-cored anchor).
         let hero = self
@@ -164,7 +165,9 @@ impl Mode for Starfield {
         let warm_gate = 0.80 - self.warp * 0.22;
 
         for (i, s) in self.stars.iter().enumerate() {
-            let Some((px, py, r)) = project(s.x, s.y, s.z) else { continue };
+            let Some((px, py, r)) = project(s.x, s.y, s.z) else {
+                continue;
+            };
             let depth = 1.0 - s.z / FAR; // 0 far .. 1 near
             // Cool field; only near stars warm toward amber.
             let base = mix(teal_deep(), teal(), smoothstep(0.0, 1.0, depth));
@@ -173,9 +176,17 @@ impl Mode for Starfield {
             let bright = (0.12 + depth * depth * 1.1).min(1.0);
 
             if streak > 0.01
-                && let Some((tx, ty, _)) = project(s.x, s.y, s.z + streak) {
-                    v.line(tx, ty, px, py, (r * 90.0).max(1.0), with_alpha(c, 0.4 * bright));
-                }
+                && let Some((tx, ty, _)) = project(s.x, s.y, s.z + streak)
+            {
+                v.line(
+                    tx,
+                    ty,
+                    px,
+                    py,
+                    (v.s(r * 1.3)).max(1.0),
+                    with_alpha(c, 0.91 * bright),
+                );
+            }
             if Some(i) == hero {
                 style::glow_core(&v, px, py, r.max(0.05), amber());
             } else {

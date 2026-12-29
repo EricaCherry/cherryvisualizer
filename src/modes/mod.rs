@@ -88,8 +88,8 @@ pub trait Mode {
     }
 
     /// True if the mode paints its own opaque background (e.g. Surfer's sky), so
-    /// the post pipeline draws it directly instead of wrapping it in the shared
-    /// backdrop + feedback.
+    /// the post pipeline omits the shared backdrop and feedback. All modes
+    /// still pass through the same depth target and bloom composite.
     fn own_background(&self) -> bool {
         false
     }
@@ -114,9 +114,21 @@ pub struct Param {
 
 impl Param {
     pub fn float(name: &'static str, value: f32, min: f32, max: f32) -> Self {
-        Param { name, kind: ParamKind::Float, value, min, max }
+        Param {
+            name,
+            kind: ParamKind::Float,
+            value,
+            min,
+            max,
+        }
     }
     pub fn int(name: &'static str, value: i32, min: i32, max: i32) -> Self {
-        Param { name, kind: ParamKind::Int, value: value as f32, min: min as f32, max: max as f32 }
+        Param {
+            name,
+            kind: ParamKind::Int,
+            value: value as f32,
+            min: min as f32,
+            max: max as f32,
+        }
     }
 }
